@@ -44,9 +44,11 @@ public class Neo4jElasticVectorStore implements ElasticVectorStore {
 	private static final int BATCH_SIZE = 2000;
 
 	/**
-	 * Assigns the next free indexes to tokens that have none. Writing to the VectorSpace node
-	 *  first takes its write lock, which Neo4j holds until the transaction ends, so concurrent
-	 *  learners queue here instead of handing out the same index twice.
+	 * Assigns the next free indexes to tokens that have none and returns how many it
+	 *  assigned. Writing to the VectorSpace node first takes its write lock, which Neo4j
+	 *  holds until the transaction ends, so concurrent learners queue here instead of handing
+	 *  out the same index twice. The count is taken under that lock, so two learners that
+	 *  share new tokens can't both report them as new.
 	 */
 	private static final String ENSURE_INDEXED =
 			"MERGE (vs:VectorSpace {name: $space}) "
@@ -58,10 +60,9 @@ public class Neo4jElasticVectorStore implements ElasticVectorStore {
 			+ "WITH vs, collect(CASE WHEN t.vector_index IS NULL THEN t END) AS fresh "
 			+ "WITH vs, fresh, vs.dimension AS base "
 			+ "SET vs.dimension = base + size(fresh) "
-			+ "WITH fresh, base "
-			+ "UNWIND range(0, size(fresh) - 1) AS i "
-			+ "WITH fresh[i] AS t, base + i AS index "
-			+ "SET t.vector_index = index";
+			+ "FOREACH (i IN range(0, size(fresh) - 1) | "
+			+ "  FOREACH (t IN [fresh[i]] | SET t.vector_index = base + i)) "
+			+ "RETURN size(fresh) AS fresh";
 
 	private static final String INDEXES_OF =
 			"UNWIND $values AS v "
@@ -115,15 +116,16 @@ public class Neo4jElasticVectorStore implements ElasticVectorStore {
 		ensureSchema();
 		Session write_session = session_factory.openSession();
 		try (Transaction tx = write_session.beginTransaction()) {
-			int before = indexesOf(write_session, distinct).size();
 			Map<String, Object> params = new HashMap<>();
 			params.put("space", VECTOR_SPACE);
 			params.put("values", distinct);
-			write_session.query(ENSURE_INDEXED, params);
-			int after = indexesOf(write_session, distinct).size();
+			int fresh = 0;
+			for (Map<String, Object> row : write_session.query(ENSURE_INDEXED, params).queryResults()) {
+				fresh = (int) toLong(row.get("fresh"));
+			}
 			accumulate(write_session, updates);
 			tx.commit();
-			return after - before;
+			return fresh;
 		}
 	}
 
