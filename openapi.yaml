@@ -14,6 +14,11 @@ tags:
     description: Prediction, feedback learning, and supervised training endpoints.
   - name: Image Ingestion
     description: Image ingestion and derived image-node creation endpoints.
+  - name: Graph Language Model
+    description: |
+      Language model stored in the graph. Token nodes hold words; PRECEDES edges hold
+      per-distance co-occurrence counts. A token's vector is assembled from its edges,
+      sorted by target index, with zeros wherever no edge exists.
 
 paths:
   /rl/predict:
@@ -167,6 +172,105 @@ paths:
               schema:
                 type: string
 
+  /learn-llm:
+    post:
+      tags: [Graph Language Model]
+      summary: Learn from text
+      description: |
+        Tokenizes the text, gives each new token a vector index and strengthens a
+        PRECEDES edge from every token to each of the next `window` tokens. Tokens that
+        never appear near each other get no edge. Runs in one transaction.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LearnLlmRequest'
+      responses:
+        '200':
+          description: Text learned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LearnLlmResult'
+        '400':
+          description: Empty text, text over 1,000,000 characters, or window outside 1-16.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /chat-llm:
+    post:
+      tags: [Graph Language Model]
+      summary: Continue a prompt from the learned graph
+      description: |
+        Predicts one token at a time. Each of the last `context_window` tokens votes with
+        its edge counts at its distance from the next position, weighted by 1/distance.
+        Only the context tokens' edges are read.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatLlmRequest'
+      responses:
+        '200':
+          description: Generated continuation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatLlmResult'
+        '400':
+          description: Empty prompt or an option out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /vector-llm:
+    get:
+      tags: [Graph Language Model]
+      summary: Get a token's elastic vector
+      description: |
+        Gathers the token's outgoing PRECEDES edges, sorts them by target index and places
+        them into a vocabulary-wide vector. Indices without an edge are zero.
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string, example: cat }
+        - name: offset
+          in: query
+          description: 0 for distance-decayed weights; d (1-16) for raw counts at exactly d tokens ahead.
+          schema: { type: integer, default: 0 }
+        - name: normalize
+          in: query
+          schema: { type: string, enum: [none, l1, l2], default: none }
+        - name: dense
+          in: query
+          description: Also return the full-width vector with explicit zeros (vocabularies up to 100,000).
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: The token's vector.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenVectorResult'
+        '400':
+          description: Input is not exactly one token, or a parameter is out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Token has never been learned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
 components:
   schemas:
     Feature:
@@ -274,3 +378,67 @@ components:
         path:
           type: string
           example: /rl/learn
+
+    LearnLlmRequest:
+      type: object
+      required: [text]
+      properties:
+        text: { type: string, example: "The cat sat on the mat. The dog sat on the rug." }
+        window: { type: integer, minimum: 1, maximum: 16, default: 4 }
+
+    LearnLlmResult:
+      type: object
+      properties:
+        token_count: { type: integer, example: 12 }
+        unique_tokens: { type: integer, example: 9 }
+        new_tokens: { type: integer, example: 3 }
+        edges_updated: { type: integer, example: 38 }
+        window: { type: integer, example: 4 }
+        dimension: { type: integer, format: int64, description: Vocabulary size (vector width)., example: 1042 }
+
+    ChatLlmRequest:
+      type: object
+      required: [prompt]
+      properties:
+        prompt: { type: string, example: the cat }
+        max_tokens: { type: integer, minimum: 1, maximum: 500, default: 40 }
+        context_window: { type: integer, minimum: 1, maximum: 16, default: 4 }
+        temperature: { type: number, minimum: 0, default: 0.7, description: 0 always picks the most probable token. }
+        top_k: { type: integer, minimum: 0, default: 40, description: 0 means no limit. }
+        repetition_penalty: { type: number, minimum: 1, default: 1.3 }
+        stop_at_sentence_end: { type: boolean, default: true }
+        random_seed: { type: integer, format: int64 }
+        learn: { type: boolean, default: false, description: Learn the prompt before replying. }
+        include_candidates: { type: boolean, default: false }
+
+    ChatLlmResult:
+      type: object
+      properties:
+        reply: { type: string, example: sat on the mat. }
+        tokens: { type: array, items: { type: string } }
+        stop_reason: { type: string, enum: [max_tokens, sentence_end, no_continuation, unknown_prompt] }
+        unknown_tokens: { type: array, items: { type: string } }
+        candidates:
+          type: array
+          description: Present when include_candidates=true. Top 5 candidates per step.
+          items:
+            type: array
+            items:
+              type: object
+              properties:
+                token: { type: string }
+                probability: { type: number, format: double }
+
+    TokenVectorResult:
+      type: object
+      properties:
+        token: { type: string, example: cat }
+        index: { type: integer, format: int64, description: The token's own position in every vector. }
+        offset: { type: integer }
+        normalize: { type: string }
+        dimension: { type: integer, format: int64 }
+        non_zero: { type: integer }
+        indices: { type: array, items: { type: integer, format: int64 } }
+        values: { type: array, items: { type: number, format: double } }
+        tokens: { type: array, items: { type: string } }
+        dense: { type: array, items: { type: number, format: double }, description: Present when dense=true. }

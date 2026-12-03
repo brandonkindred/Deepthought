@@ -50,9 +50,12 @@ src/main/java/
     │   ├── LanguageModelController.java          # /llm/*
     │   ├── LogisticRegressionController.java     # /lr/*
     │   ├── ImageIngestionController.java         # /images/*
+    │   ├── GraphLanguageModelController.java     # /learn-llm, /chat-llm, /vector-llm
     │   ├── TokenSample.java
     │   └── dto/
-    │       └── ImageIngestRequest.java
+    │       ├── ImageIngestRequest.java
+    │       ├── LearnLlmRequest.java
+    │       └── ChatLlmRequest.java
     ├── brain/
     │   ├── Brain.java                # Core prediction/learning orchestrator
     │   ├── QLearn.java               # Q-learning algorithm
@@ -69,6 +72,13 @@ src/main/java/
     │   └── VocabularyWeights.java
     ├── image/
     │   └── ImageProcessingService.java
+    ├── llm/                          # Graph language model (see docs/GRAPH_LANGUAGE_MODEL.md)
+    │   ├── GraphLanguageModelService.java  # learn / chat / vector
+    │   ├── ElasticVector.java        # Sparse vector assembled from edges
+    │   ├── ElasticVectorStore.java   # Persistence interface
+    │   ├── Neo4jElasticVectorStore.java    # Cypher implementation
+    │   ├── TextTokenizer.java
+    │   └── ContextEdge.java, EdgeUpdate.java, *Result.java
     ├── models/                       # Neo4j entities
     │   ├── Token.java
     │   ├── Vocabulary.java
@@ -109,6 +119,7 @@ src/test/java/
     │   └── dto/ImageIngestRequestTests.java
     ├── image/
     │   └── ImageProcessingServiceTests.java
+    ├── llm/                          # Uses InMemoryElasticVectorStore, no Neo4j needed
     ├── models/                       # Entity tests
     │   ├── VocabularyTests.java
     │   ├── MemoryRecordTokenTests.java
@@ -137,12 +148,15 @@ but kept explicit).
 ```
 (Token) -[HAS_RELATED_TOKEN {weight}]-> (Token)
 (MemoryRecord) -[PREDICTION {weight}]-> (Token)
+(Token {vector_index}) -[PRECEDES {offsets, count, weight}]-> (Token)   # graph LM
+(VectorSpace {name, dimension})                                         # graph LM index counter
 ```
 
 - **Token** nodes hold a `value` string (e.g., "button", "click")
 - **TokenWeight** edges store learned weights (0.0–1.0) between tokens
 - **MemoryRecord** nodes store prediction context (inputs, outputs, policy matrix)
 - **Prediction** edges link memory records to predicted tokens with confidence weights
+- **PRECEDES** edges belong to the graph language model: `offsets[d-1]` counts how often the target followed the source at distance `d`. A token's vector is its outgoing edges sorted by target `vector_index`, with zeros elsewhere. The LM shares `Token` nodes with `/rl` but never touches `HAS_RELATED_TOKEN`
 
 ### Request Flow
 
@@ -168,6 +182,9 @@ but kept explicit).
 | POST | `/rl/predict` | Generate prediction from JSON input + output labels |
 | POST | `/rl/learn` | Apply learning feedback for a memory record |
 | POST | `/rl/train` | Train on labeled JSON data |
+| POST | `/learn-llm` | Learn raw text into `PRECEDES` edges (JSON `{text, window}`) |
+| POST | `/chat-llm` | Continue a prompt from the learned graph (JSON `{prompt, ...}`) |
+| GET | `/vector-llm` | A token's elastic vector, sparse or dense |
 
 ## Configuration
 
