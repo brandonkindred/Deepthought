@@ -64,9 +64,6 @@ public class GraphLanguageModelController {
 		if (request == null) {
 			throw new IllegalArgumentException("request body is required");
 		}
-		if (Boolean.TRUE.equals(request.getLearn())) {
-			graph_language_model.learn(request.getPrompt(), request.getContextWindow());
-		}
 		return graph_language_model.chat(request);
 	}
 

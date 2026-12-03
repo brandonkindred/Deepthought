@@ -188,7 +188,8 @@ public class GraphLanguageModelService {
 
 	/**
 	 * Continues {@code request.prompt} by repeatedly predicting the next token from the
-	 *  trailing context window. See the class comment for the scoring rule.
+	 *  trailing context window. See the class comment for the scoring rule. With
+	 *  {@code learn=true} the prompt is learned first, once all options are valid.
 	 *
 	 * @throws IllegalArgumentException if the prompt is empty or an option is out of range
 	 */
@@ -226,6 +227,11 @@ public class GraphLanguageModelService {
 		List<String> context = new ArrayList<>(TextTokenizer.tokenize(request.getPrompt()));
 		if (context.isEmpty()) {
 			throw new IllegalArgumentException("prompt contains no tokens");
+		}
+		// Learn only after every option is validated: learning commits, so a request rejected
+		//  afterwards would still have changed the model.
+		if (Boolean.TRUE.equals(request.getLearn())) {
+			learn(request.getPrompt(), context_window);
 		}
 		Map<String, Long> known = store.indexesOf(new LinkedHashSet<>(context));
 		List<String> unknown = new ArrayList<>();
@@ -352,10 +358,13 @@ public class GraphLanguageModelService {
 		if (top_k > 0 && ranked.size() > top_k) {
 			ranked = ranked.subList(0, top_k);
 		}
+		// Scale relative to the top probability so the top weight is exactly 1: raising raw
+		//  probabilities to 1/temperature underflows to zero for small temperatures.
+		double top = ranked.get(0).getValue();
 		double[] weights = new double[ranked.size()];
 		double total = 0.0;
 		for (int i = 0; i < ranked.size(); i++) {
-			weights[i] = Math.pow(ranked.get(i).getValue(), 1.0 / temperature);
+			weights[i] = Math.pow(ranked.get(i).getValue() / top, 1.0 / temperature);
 			total += weights[i];
 		}
 		if (total <= 0.0 || Double.isNaN(total) || Double.isInfinite(total)) {

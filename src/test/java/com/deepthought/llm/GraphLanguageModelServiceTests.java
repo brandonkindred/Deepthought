@@ -284,6 +284,32 @@ public class GraphLanguageModelServiceTests {
 		assertTrue(store.outgoing_edge_queries <= 9, "queries: " + store.outgoing_edge_queries);
 	}
 
+	@Test
+	public void chatLearnsThePromptWhenAsked() {
+		ChatLlmRequest request = greedy("x y");
+		request.setLearn(true);
+
+		service.chat(request);
+
+		assertEquals(store.edges.get("x").get("y")[0], 1L);
+	}
+
+	@Test
+	public void rejectedChatDoesNotLearnThePrompt() {
+		ChatLlmRequest request = new ChatLlmRequest("x y");
+		request.setLearn(true);
+		request.setMaxTokens(0);
+
+		try {
+			service.chat(request);
+		} catch (IllegalArgumentException expected) {
+			// rejected, as it should be
+		}
+
+		assertTrue(store.indexes.isEmpty());
+		assertTrue(store.edges.isEmpty());
+	}
+
 	@Test(expectedExceptions = IllegalArgumentException.class)
 	public void chatRejectsEmptyPrompt() {
 		service.chat(new ChatLlmRequest(" "));
@@ -329,6 +355,32 @@ public class GraphLanguageModelServiceTests {
 				Arrays.asList("a"), rows, 2.0);
 
 		assertEquals(distribution.get("b"), 2.0 / 3.0, 1e-12);
+	}
+
+	@Test
+	public void tinyTemperatureStillSamplesAmongTies() {
+		Map<String, Double> distribution = new HashMap<>();
+		distribution.put("a", 0.5);
+		distribution.put("b", 0.5);
+		Random random = new Random(3);
+
+		int a = 0;
+		for (int i = 0; i < 1000; i++) {
+			if (GraphLanguageModelService.sample(distribution, 0.0001, 0, random).equals("a")) {
+				a++;
+			}
+		}
+
+		assertTrue(a > 400 && a < 600, "a chosen " + a + " of 1000");
+	}
+
+	@Test
+	public void tinyTemperaturePicksTheClearFavourite() {
+		Map<String, Double> distribution = new HashMap<>();
+		distribution.put("a", 0.4);
+		distribution.put("b", 0.6);
+
+		assertEquals(GraphLanguageModelService.sample(distribution, 0.0001, 0, new Random(5)), "b");
 	}
 
 	@Test
