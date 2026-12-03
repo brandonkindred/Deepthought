@@ -14,7 +14,6 @@ import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import com.deepthought.api.dto.ChatLlmRequest;
 
@@ -63,13 +62,13 @@ public class GraphLanguageModelService {
 
 	/**
 	 * Tokenizes {@code text}, indexes any new tokens and strengthens the {@code PRECEDES}
-	 *  edge from every token to each of the {@code window} tokens after it.
+	 *  edge from every token to each of the {@code window} tokens after it, atomically
+	 *  (see {@link ElasticVectorStore#learn}).
 	 *
 	 * @param window tokens ahead to link; {@code null} means {@link #DEFAULT_WINDOW}
 	 * @throws IllegalArgumentException if the text is empty, too long or has no tokens, or
 	 *         the window is outside {@code [1, MAX_WINDOW]}
 	 */
-	@Transactional
 	public LearnResult learn(String text, Integer window) {
 		if (text == null || text.trim().isEmpty()) {
 			throw new IllegalArgumentException("text cannot be empty");
@@ -87,13 +86,9 @@ public class GraphLanguageModelService {
 		}
 
 		Set<String> distinct = new LinkedHashSet<>(tokens);
-		int already_indexed = store.indexesOf(distinct).size();
-		int now_indexed = store.ensureIndexed(distinct).size();
-		int new_tokens = now_indexed - already_indexed;
-		long dimension = store.dimension();
-
 		List<EdgeUpdate> updates = cooccurrences(tokens, w);
-		store.accumulate(updates);
+		int new_tokens = store.learn(distinct, updates);
+		long dimension = store.dimension();
 		log.debug("learned {} tokens ({} new), {} edges, window {}", tokens.size(), new_tokens, updates.size(), w);
 		return new LearnResult(tokens.size(), distinct.size(), new_tokens, updates.size(), w, dimension);
 	}
@@ -149,13 +144,16 @@ public class GraphLanguageModelService {
 		if (index == null) {
 			return null;
 		}
+		List<ContextEdge> edges = store.outgoingEdges(Collections.singleton(value)).get(value);
+		// Read the dimension after the edges: it only grows, and an index is assigned before
+		//  any edge pointing at it commits, so every loaded edge's index is below it even if a
+		//  concurrent learn commits between the two reads.
 		long dimension = store.dimension();
 		if (dense && dimension > MAX_DENSE_DIMENSION) {
 			throw new IllegalArgumentException("dense output is limited to " + MAX_DENSE_DIMENSION
 					+ " dimensions; the vocabulary has " + dimension);
 		}
 
-		List<ContextEdge> edges = store.outgoingEdges(Collections.singleton(value)).get(value);
 		Map<Long, Double> components = new HashMap<>();
 		Map<Long, String> names = new HashMap<>();
 		if (edges != null) {

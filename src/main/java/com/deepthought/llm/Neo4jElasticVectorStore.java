@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.neo4j.ogm.model.Result;
 import org.neo4j.ogm.session.Session;
 import org.neo4j.ogm.session.SessionFactory;
+import org.neo4j.ogm.transaction.Transaction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -98,22 +99,40 @@ public class Neo4jElasticVectorStore implements ElasticVectorStore {
 
 	private final AtomicBoolean schema_ready = new AtomicBoolean(false);
 
+	/**
+	 * Runs in its own session and transaction rather than joining a Spring-managed one,
+	 *  because the schema must be in place before the transaction starts: Neo4j aborts any
+	 *  transaction that began before a constraint was created. Index assignment first writes
+	 *  to the {@code VectorSpace} node, taking its write lock until commit, so concurrent
+	 *  learns queue there.
+	 */
 	@Override
-	public Map<String, Long> ensureIndexed(Collection<String> values) {
+	public int learn(Collection<String> values, Collection<EdgeUpdate> updates) {
 		List<String> distinct = new ArrayList<>(new LinkedHashSet<>(values));
 		if (distinct.isEmpty()) {
-			return new HashMap<>();
+			return 0;
 		}
 		ensureSchema();
-		Map<String, Object> params = new HashMap<>();
-		params.put("space", VECTOR_SPACE);
-		params.put("values", distinct);
-		session.query(ENSURE_INDEXED, params);
-		return indexesOf(distinct);
+		Session write_session = session_factory.openSession();
+		try (Transaction tx = write_session.beginTransaction()) {
+			int before = indexesOf(write_session, distinct).size();
+			Map<String, Object> params = new HashMap<>();
+			params.put("space", VECTOR_SPACE);
+			params.put("values", distinct);
+			write_session.query(ENSURE_INDEXED, params);
+			int after = indexesOf(write_session, distinct).size();
+			accumulate(write_session, updates);
+			tx.commit();
+			return after - before;
+		}
 	}
 
 	@Override
 	public Map<String, Long> indexesOf(Collection<String> values) {
+		return indexesOf(session, values);
+	}
+
+	private static Map<String, Long> indexesOf(Session session, Collection<String> values) {
 		Map<String, Long> indexes = new HashMap<>();
 		if (values.isEmpty()) {
 			return indexes;
@@ -126,8 +145,7 @@ public class Neo4jElasticVectorStore implements ElasticVectorStore {
 		return indexes;
 	}
 
-	@Override
-	public void accumulate(Collection<EdgeUpdate> updates) {
+	private static void accumulate(Session session, Collection<EdgeUpdate> updates) {
 		List<Map<String, Object>> batch = new ArrayList<>(Math.min(updates.size(), BATCH_SIZE));
 		for (EdgeUpdate update : updates) {
 			Map<String, Object> row = new HashMap<>();
@@ -138,16 +156,16 @@ public class Neo4jElasticVectorStore implements ElasticVectorStore {
 			row.put("weight", update.weight());
 			batch.add(row);
 			if (batch.size() == BATCH_SIZE) {
-				writeBatch(batch);
+				writeBatch(session, batch);
 				batch = new ArrayList<>(BATCH_SIZE);
 			}
 		}
 		if (!batch.isEmpty()) {
-			writeBatch(batch);
+			writeBatch(session, batch);
 		}
 	}
 
-	private void writeBatch(List<Map<String, Object>> batch) {
+	private static void writeBatch(Session session, List<Map<String, Object>> batch) {
 		Map<String, Object> params = new HashMap<>();
 		params.put("updates", batch);
 		session.query(ACCUMULATE, params);
@@ -187,24 +205,56 @@ public class Neo4jElasticVectorStore implements ElasticVectorStore {
 	}
 
 	/**
-	 * Creates the {@code Token(value)} index the language model's lookups depend on. Runs
-	 *  once, lazily, so the application can still start while Neo4j is down. Neo4j refuses
-	 *  schema changes inside a transaction that also writes data, so this uses its own
-	 *  session and auto-commit transaction. Failure is logged and tolerated: queries stay
-	 *  correct, only slower.
+	 * Prepares the schema the language model depends on. Runs once per JVM, lazily, so the
+	 *  application can still start while Neo4j is down. Neo4j refuses schema changes inside
+	 *  a transaction that also writes data, so every statement here runs in its own session
+	 *  and auto-commit transaction.
+	 *
+	 * <ol>
+	 * <li>A uniqueness constraint on {@code VectorSpace(name)}. Without it, two first-ever
+	 *  learns running at once could each {@code MERGE} their own {@code VectorSpace} node,
+	 *  lock different nodes and hand out the same indexes. With it, Neo4j serializes the
+	 *  {@code MERGE} itself.</li>
+	 * <li>The {@code VectorSpace} node, created up front so later {@code MERGE}s only match.</li>
+	 * <li>An index on {@code Token(value)}. Optional: without it lookups are only slower.</li>
+	 * </ol>
+	 *
+	 * {@code synchronized} so that concurrent first requests in this JVM wait for the schema
+	 *  instead of racing past it.
 	 */
-	private void ensureSchema() {
+	private synchronized void ensureSchema() {
 		if (schema_ready.get()) {
 			return;
 		}
-		try {
-			session_factory.openSession()
-					.query("CREATE INDEX token_value IF NOT EXISTS FOR (t:Token) ON (t.value)", new HashMap<>());
-			schema_ready.set(true);
-		} catch (RuntimeException e) {
-			log.warn("could not create index on :Token(value); lookups will scan: {}", e.getMessage());
-			schema_ready.set(true);
+		if (!runSchema(
+				// Neo4j 4.1-4.4
+				"CREATE CONSTRAINT vector_space_name IF NOT EXISTS ON (vs:VectorSpace) ASSERT vs.name IS UNIQUE",
+				// Neo4j 5+
+				"CREATE CONSTRAINT vector_space_name IF NOT EXISTS FOR (vs:VectorSpace) REQUIRE vs.name IS UNIQUE")) {
+			log.warn("could not create a uniqueness constraint on :VectorSpace(name); concurrent first "
+					+ "learns from separate application instances could assign duplicate vector indexes");
 		}
+		Map<String, Object> params = new HashMap<>();
+		params.put("space", VECTOR_SPACE);
+		session_factory.openSession().query(
+				"MERGE (vs:VectorSpace {name: $space}) ON CREATE SET vs.dimension = 0", params);
+		if (!runSchema("CREATE INDEX token_value IF NOT EXISTS FOR (t:Token) ON (t.value)")) {
+			log.warn("could not create an index on :Token(value); lookups will scan");
+		}
+		schema_ready.set(true);
+	}
+
+	/** Runs the first statement Neo4j accepts; returns whether any succeeded. */
+	private boolean runSchema(String... alternatives) {
+		for (String statement : alternatives) {
+			try {
+				session_factory.openSession().query(statement, new HashMap<>());
+				return true;
+			} catch (RuntimeException e) {
+				log.debug("schema statement rejected: {} ({})", statement, e.getMessage());
+			}
+		}
+		return false;
 	}
 
 	private static List<Long> toList(long[] values) {

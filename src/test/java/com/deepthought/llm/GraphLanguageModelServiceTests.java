@@ -157,6 +157,31 @@ public class GraphLanguageModelServiceTests {
 		assertEquals(result.getDense(), new double[] { 0.0, 0.0 });
 	}
 
+	@Test
+	public void vectorToleratesALearnCommittingBetweenItsReads() {
+		// Another request learns "a z" while this one reads a's vector: the new edge points
+		//  at index 2, which a dimension read before the edges (2) would not cover.
+		InMemoryElasticVectorStore racing = new InMemoryElasticVectorStore() {
+			private boolean raced = false;
+
+			@Override
+			public java.util.Map<String, java.util.List<ContextEdge>> outgoingEdges(java.util.Collection<String> sources) {
+				if (!raced) {
+					raced = true;
+					new GraphLanguageModelService(this).learn("a z", 1);
+				}
+				return super.outgoingEdges(sources);
+			}
+		};
+		GraphLanguageModelService racing_service = new GraphLanguageModelService(racing);
+		racing_service.learn("a b", 1);
+
+		TokenVectorResult result = racing_service.vector("a", 0, "none", false);
+
+		assertEquals(result.getDimension(), 3);
+		assertEquals(result.getNeighbors(), Arrays.asList("b", "z"));
+	}
+
 	@Test(expectedExceptions = IllegalArgumentException.class)
 	public void vectorRejectsMultiTokenInput() {
 		service.vector("two words", 0, "none", false);

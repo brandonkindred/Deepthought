@@ -49,13 +49,26 @@ size. `include_candidates=true` returns the top 5 choices per step for inspectio
 
 ## Concurrency and transactions
 
-`/learn-llm` runs in one transaction. Index assignment begins by writing to the
-`VectorSpace` node, which takes its write lock until commit. Concurrent learns therefore
-run one at a time. They can't hand out duplicate indexes or create duplicate edges
-(verified with 12 parallel requests). Learning throughput is serialized as a result.
+`/learn-llm` runs in one transaction, which the Neo4j store opens itself. It writes to the
+`VectorSpace` node first, taking that node's write lock until commit. Concurrent learns
+therefore run one at a time. They can't hand out duplicate indexes or create duplicate
+edges (verified with 12 parallel requests). Learning throughput is serialized as a result.
 
-The `Token(value)` index is created lazily, in its own session, on the first learn.
-Neo4j rejects schema changes in a transaction that also writes data.
+Before the first learn, the store prepares the schema, each statement in its own
+auto-commit transaction:
+
+1. A uniqueness constraint on `VectorSpace(name)`. Without it, two first-ever learns
+   could each create their own `VectorSpace` node and assign overlapping indexes.
+2. The `VectorSpace` node itself.
+3. An index on `Token(value)`.
+
+The schema has to be in place before the learn transaction opens. Neo4j rejects schema
+changes in a transaction that also writes data, and it aborts any transaction that
+started before a constraint was created.
+
+`/vector-llm` reads a token's edges before reading `dimension`. The dimension only grows,
+and an index is assigned before any edge pointing at it commits. So the dimension always
+covers every loaded edge, even if another learn commits between the two reads.
 
 ## What this is, and what it isn't
 

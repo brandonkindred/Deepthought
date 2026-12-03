@@ -18,17 +18,19 @@ class InMemoryElasticVectorStore implements ElasticVectorStore {
 	int outgoing_edge_queries = 0;
 
 	@Override
-	public Map<String, Long> ensureIndexed(Collection<String> values) {
+	public int learn(Collection<String> values, Collection<EdgeUpdate> updates) {
+		int fresh = 0;
 		for (String value : values) {
 			if (!indexes.containsKey(value)) {
 				indexes.put(value, (long) indexes.size());
+				fresh++;
 			}
 		}
-		return indexesOf(values);
+		accumulate(updates);
+		return fresh;
 	}
 
-	@Override
-	public void accumulate(Collection<EdgeUpdate> updates) {
+	private void accumulate(Collection<EdgeUpdate> updates) {
 		for (EdgeUpdate update : updates) {
 			Map<String, long[]> row = edges.computeIfAbsent(update.getSource(), k -> new TreeMap<>());
 			long[] existing = row.get(update.getTarget());

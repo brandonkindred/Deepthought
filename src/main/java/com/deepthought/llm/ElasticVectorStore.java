@@ -12,14 +12,15 @@ import java.util.Map;
 public interface ElasticVectorStore {
 
 	/**
-	 * Makes sure every value has a {@code Token} node with a {@code vector_index}, assigning
-	 *  the next free indexes to values that have none, and returns the index of every value.
-	 *  Index assignment must be atomic: two concurrent calls never hand out the same index.
+	 * Records one piece of learned text atomically: makes sure every value has a
+	 *  {@code Token} node with a {@code vector_index}, assigning the next free indexes to
+	 *  values that have none, then adds each update's counts to its edge, creating edges
+	 *  that do not exist. Index assignment must be serialized: two concurrent calls never
+	 *  hand out the same index.
+	 *
+	 * @return how many of {@code values} received an index for the first time
 	 */
-	Map<String, Long> ensureIndexed(Collection<String> values);
-
-	/** Adds each update's counts to its edge, creating the edge when it does not exist. */
-	void accumulate(Collection<EdgeUpdate> updates);
+	int learn(Collection<String> values, Collection<EdgeUpdate> updates);
 
 	/** Number of indexed tokens: the width of every token vector. */
 	long dimension();
