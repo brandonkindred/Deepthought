@@ -17,9 +17,16 @@ import java.util.regex.Pattern;
  */
 public final class TextTokenizer {
 
+	/**
+	 * Every repetition is possessive ({@code *+}, {@code ++}). Java's regex engine recurses
+	 *  once per iteration of a backtracking group repetition, so a single long hyphenated
+	 *  word or separator-delimited number would overflow the stack; possessive repetitions
+	 *  never backtrack and run iteratively. Tokenization is unchanged, because no
+	 *  alternative here ever needs to give characters back.
+	 */
 	private static final Pattern TOKEN_PATTERN = Pattern.compile(
-			"\\p{L}[\\p{L}\\p{M}\\p{N}]*(?:['’\\-][\\p{L}\\p{M}\\p{N}]+)*"
-			+ "|\\p{N}+(?:[.,]\\p{N}+)*"
+			"\\p{L}[\\p{L}\\p{M}\\p{N}]*+(?:['’\\-][\\p{L}\\p{M}\\p{N}]++)*+"
+			+ "|\\p{N}++(?:[.,]\\p{N}++)*+"
 			+ "|[^\\s\\p{L}\\p{N}]");
 
 	/** Tokens that attach to the token before them when text is rebuilt. */
