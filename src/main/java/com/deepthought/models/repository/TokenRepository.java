@@ -24,7 +24,7 @@ public interface TokenRepository extends Neo4jRepository<Token, Long> {
 	 *
 	 * @return {@link Set} of {@link TokenWeights}
 	 */
-	@Query("MATCH (s:Token{value:{value}})-[fw:HAS_RELATED_TOKEN]->(t:Token) RETURN s, fw, t")
+	@Query("MATCH (s:Token{value:$value})-[fw:HAS_RELATED_TOKEN]->(t:Token) RETURN s, fw, t")
 	public Set<TokenWeight> getTokenWeights(@Param("value") String value);
 
 	/**
@@ -35,7 +35,7 @@ public interface TokenRepository extends Neo4jRepository<Token, Long> {
 	 *
 	 * @return {@link List} of {@link Token}s
 	 */
-	@Query("MATCH p=(f1:Token{value:{input_value}})-[fw:HAS_RELATED_TOKEN]->(f2:Token{value:{output_value}}) RETURN f1,fw,f2")
+	@Query("MATCH p=(f1:Token{value:$input_value})-[fw:HAS_RELATED_TOKEN]->(f2:Token{value:$output_value}) RETURN f1,fw,f2")
 	public List<Token> getConnectedTokens(@Param("input_value") String input_value,
 									      @Param("output_value") String output_value);
 
@@ -46,10 +46,10 @@ public interface TokenRepository extends Neo4jRepository<Token, Long> {
 	 * @param output_value
 	 * @param weight
 	 */
-	@Query("MATCH (f_in:Token),(f_out:Token)" +
-			"WHERE f_in.value = {input_value} AND f_out.value = {output_value}" +
-			"CREATE (f_in)-[r:HAS_RELATED_TOKEN{ weight: {weight}}]->(f_out)" +
-			"RETURN r ")
+	@Query("MATCH (f_in:Token),(f_out:Token) " +
+			"WHERE f_in.value = $input_value AND f_out.value = $output_value " +
+			"CREATE (f_in)-[r:HAS_RELATED_TOKEN{ weight: $weight}]->(f_out) " +
+			"RETURN r")
 	public TokenWeight createWeightedConnection(@Param("input_value") String input_value,
 										        @Param("output_value") String output_value,
 										        @Param("weight") double weight);
