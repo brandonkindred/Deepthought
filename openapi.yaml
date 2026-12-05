@@ -16,9 +16,11 @@ tags:
     description: Image ingestion and derived image-node creation endpoints.
   - name: Graph Language Model
     description: |
-      Language model stored in the graph. Token nodes hold words; PRECEDES edges hold
-      per-distance co-occurrence counts. A token's vector is assembled from its edges,
-      sorted by target index, with zeros wherever no edge exists.
+      Language model with two engines trained on the same text. The graph: Token nodes hold
+      words, PRECEDES edges hold per-distance co-occurrence counts, and a token's vector is
+      assembled from its edges, sorted by target index, with zeros wherever no edge exists.
+      The transformer: a small decoder-only model with an elastic vocabulary, trained on CPU
+      and checkpointed in Neo4j. /chat-llm uses the transformer once it has been trained.
 
 paths:
   /rl/predict:
@@ -179,7 +181,8 @@ paths:
       description: |
         Tokenizes the text, gives each new token a vector index and strengthens a
         PRECEDES edge from every token to each of the next `window` tokens. Tokens that
-        never appear near each other get no edge. Runs in one transaction.
+        never appear near each other get no edge. Runs in one transaction. Then trains the
+        transformer on the same tokens for `transformer_steps` optimizer steps and saves it.
       requestBody:
         required: true
         content:
@@ -194,7 +197,40 @@ paths:
               schema:
                 $ref: '#/components/schemas/LearnLlmResult'
         '400':
-          description: Empty text, text over 1,000,000 characters, or window outside 1-16.
+          description: Empty text, text over 1,000,000 characters, window outside 1-16, or transformer_steps outside 0-5000.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /train-llm:
+    post:
+      tags: [Graph Language Model]
+      summary: Keep training the transformer
+      description: |
+        Runs more optimizer steps over the transformer's replay buffer (a uniform sample of
+        every text learned so far) without adding new text.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TrainLlmRequest'
+      responses:
+        '200':
+          description: Training round finished and checkpointed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransformerTrainingResult'
+        '400':
+          description: steps missing or outside 1-5000.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Transformer disabled, or nothing learned yet.
           content:
             application/json:
               schema:
@@ -203,11 +239,13 @@ paths:
   /chat-llm:
     post:
       tags: [Graph Language Model]
-      summary: Continue a prompt from the learned graph
+      summary: Continue a prompt
       description: |
-        Predicts one token at a time. Each of the last `context_window` tokens votes with
-        its edge counts at its distance from the next position, weighted by 1/distance.
-        Only the context tokens' edges are read.
+        Predicts one token at a time with the selected engine. `transformer` runs the
+        decoder-only transformer over the last block_size (default 32) tokens. `graph` lets
+        each of the last `context_window` tokens vote with its edge counts at its distance
+        from the next position, weighted by 1/distance. `auto` (default) uses the
+        transformer once it has been trained, the graph until then.
       requestBody:
         required: true
         content:
@@ -222,7 +260,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ChatLlmResult'
         '400':
-          description: Empty prompt or an option out of range.
+          description: Empty prompt, unknown engine, or an option out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: engine=transformer, but the transformer is disabled or untrained.
           content:
             application/json:
               schema:
@@ -385,6 +429,26 @@ components:
       properties:
         text: { type: string, example: "The cat sat on the mat. The dog sat on the rug." }
         window: { type: integer, minimum: 1, maximum: 16, default: 4 }
+        transformer_steps: { type: integer, minimum: 0, maximum: 5000, description: "Transformer optimizer steps. Omit to size the budget to the text (32-256); 0 skips training." }
+
+    TrainLlmRequest:
+      type: object
+      required: [steps]
+      properties:
+        steps: { type: integer, minimum: 1, maximum: 5000, example: 200 }
+
+    TransformerTrainingResult:
+      type: object
+      properties:
+        steps: { type: integer, example: 64 }
+        initial_loss: { type: number, format: double, description: Mean cross-entropy (nats/token) of the first batch; absent when no steps ran., example: 2.46 }
+        final_loss: { type: number, format: double, description: Mean cross-entropy of the last batch; absent when no steps ran., example: 0.03 }
+        vocab_size: { type: integer, example: 1042 }
+        new_tokens: { type: integer, example: 3 }
+        parameters: { type: integer, format: int64, example: 167000 }
+        trained_steps: { type: integer, format: int64, description: Lifetime optimizer steps., example: 1280 }
+        replay_sequences: { type: integer, example: 512 }
+        millis: { type: integer, format: int64, example: 850 }
 
     LearnLlmResult:
       type: object
@@ -395,6 +459,10 @@ components:
         edges_updated: { type: integer, example: 38 }
         window: { type: integer, example: 4 }
         dimension: { type: integer, format: int64, description: Vocabulary size (vector width)., example: 1042 }
+        transformer:
+          description: Transformer training on this text; absent when the transformer is disabled.
+          allOf:
+            - $ref: '#/components/schemas/TransformerTrainingResult'
 
     ChatLlmRequest:
       type: object
@@ -402,7 +470,8 @@ components:
       properties:
         prompt: { type: string, example: the cat }
         max_tokens: { type: integer, minimum: 1, maximum: 500, default: 40 }
-        context_window: { type: integer, minimum: 1, maximum: 16, default: 4 }
+        engine: { type: string, enum: [auto, transformer, graph], default: auto }
+        context_window: { type: integer, minimum: 1, maximum: 16, default: 4, description: "Graph engine: voting tokens. Both engines: span of the repetition penalty." }
         temperature: { type: number, minimum: 0, default: 0.7, description: 0 always picks the most probable token. }
         top_k: { type: integer, minimum: 0, default: 40, description: 0 means no limit. }
         repetition_penalty: { type: number, minimum: 1, default: 1.3 }
@@ -410,11 +479,13 @@ components:
         random_seed: { type: integer, format: int64 }
         learn: { type: boolean, default: false, description: Learn the prompt before replying. }
         include_candidates: { type: boolean, default: false }
+        include_attention: { type: boolean, default: false, description: Per step, the context tokens the transformer attended to most. }
 
     ChatLlmResult:
       type: object
       properties:
         reply: { type: string, example: sat on the mat. }
+        engine: { type: string, enum: [transformer, graph] }
         tokens: { type: array, items: { type: string } }
         stop_reason: { type: string, enum: [max_tokens, sentence_end, no_continuation, unknown_prompt] }
         unknown_tokens: { type: array, items: { type: string } }
@@ -428,6 +499,17 @@ components:
               properties:
                 token: { type: string }
                 probability: { type: number, format: double }
+        attention:
+          type: array
+          description: Present when include_attention=true. Up to 5 context tokens per step, strongest first; empty lists for the graph engine.
+          items:
+            type: array
+            items:
+              type: object
+              properties:
+                token: { type: string }
+                position: { type: integer }
+                weight: { type: number, format: double }
 
     TokenVectorResult:
       type: object

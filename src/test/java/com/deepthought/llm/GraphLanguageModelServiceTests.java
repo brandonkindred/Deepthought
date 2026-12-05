@@ -16,6 +16,9 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import com.deepthought.api.dto.ChatLlmRequest;
+import com.deepthought.llm.transformer.InMemoryTransformerCheckpointStore;
+import com.deepthought.llm.transformer.TransformerConfig;
+import com.deepthought.llm.transformer.TransformerEngine;
 
 @Test(groups = "Regression")
 public class GraphLanguageModelServiceTests {
@@ -203,6 +206,7 @@ public class GraphLanguageModelServiceTests {
 		assertEquals(result.getReply(), "brown fox jumps over the lazy dog.");
 		assertEquals(result.getStopReason(), ChatResult.StopReason.sentence_end);
 		assertTrue(result.getUnknownTokens().isEmpty());
+		assertEquals(result.getEngine(), "graph");
 	}
 
 	@Test
@@ -337,8 +341,7 @@ public class GraphLanguageModelServiceTests {
 		rows.put("x", Arrays.asList(new ContextEdge("p", 0, 0, 1, new long[] { 0, 1 })));  // votes p at distance 2
 		rows.put("y", Arrays.asList(new ContextEdge("q", 1, 0, 1, new long[] { 1 })));     // votes q at distance 1
 
-		Map<String, Double> distribution = GraphLanguageModelService.nextTokenDistribution(
-				Arrays.asList("x", "y"), rows, 1.0);
+		Map<String, Double> distribution = GraphEngine.nextTokenDistribution(Arrays.asList("x", "y"), rows);
 
 		assertEquals(distribution.get("q"), 1.0 / 1.5, 1e-12);
 		assertEquals(distribution.get("p"), 0.5 / 1.5, 1e-12);
@@ -351,8 +354,8 @@ public class GraphLanguageModelServiceTests {
 				new ContextEdge("a", 0, 0, 1, new long[] { 1 }),
 				new ContextEdge("b", 1, 0, 1, new long[] { 1 })));
 
-		Map<String, Double> distribution = GraphLanguageModelService.nextTokenDistribution(
-				Arrays.asList("a"), rows, 2.0);
+		Map<String, Double> distribution = GraphLanguageModelService.applyRepetitionPenalty(
+				GraphEngine.nextTokenDistribution(Arrays.asList("a"), rows), Arrays.asList("a"), 2.0);
 
 		assertEquals(distribution.get("b"), 2.0 / 3.0, 1e-12);
 	}
@@ -395,5 +398,109 @@ public class GraphLanguageModelServiceTests {
 			assertNotNull(GraphLanguageModelService.sample(distribution, 1.0, 2, random));
 			assertFalse(GraphLanguageModelService.sample(distribution, 1.0, 2, random).equals("c"));
 		}
+	}
+
+	// ---- engines ----
+
+	private GraphLanguageModelService withTransformer() {
+		TransformerEngine engine = new TransformerEngine(
+				new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 64, 3L), new InMemoryTransformerCheckpointStore());
+		return new GraphLanguageModelService(store, java.util.Optional.of(engine));
+	}
+
+	@Test
+	public void learnTrainsTheTransformerOnTheSameText() {
+		GraphLanguageModelService both = withTransformer();
+
+		LearnResult result = both.learn("the cat sat on the mat .", 2, 10);
+
+		assertNotNull(result.getTransformer());
+		assertEquals(result.getTransformer().getSteps(), 10);
+		assertEquals(result.getTransformer().getVocabSize(), 6);
+		assertEquals(store.edges.get("the").get("cat")[0], 1L, "the graph still learns");
+	}
+
+	@Test
+	public void graphOnlyServiceReportsNoTransformerTraining() {
+		assertNull(service.learn("a b", 1).getTransformer());
+	}
+
+	@Test
+	public void autoUsesTheTransformerOnceTrained() {
+		GraphLanguageModelService both = withTransformer();
+		both.learn("the quick brown fox jumps over the lazy dog .", 4, 0);
+		assertEquals(both.chat(greedy("the quick")).getEngine(), "graph", "untrained transformer falls back");
+
+		both.learn("the quick brown fox jumps over the lazy dog .", 4, 200);
+		ChatResult result = both.chat(greedy("the quick"));
+
+		assertEquals(result.getEngine(), "transformer");
+		assertEquals(result.getReply(), "brown fox jumps over the lazy dog.");
+	}
+
+	@Test
+	public void requestCanPinTheGraphEngine() {
+		GraphLanguageModelService both = withTransformer();
+		both.learn("a b c .", 2, 20);
+		ChatLlmRequest request = greedy("a");
+		request.setEngine("graph");
+
+		assertEquals(both.chat(request).getEngine(), "graph");
+	}
+
+	@Test(expectedExceptions = IllegalStateException.class)
+	public void requestingAnUntrainedTransformerConflicts() {
+		GraphLanguageModelService both = withTransformer();
+		both.learn("a b c", 2, 0);
+		ChatLlmRequest request = greedy("a");
+		request.setEngine("transformer");
+		both.chat(request);
+	}
+
+	@Test(expectedExceptions = IllegalStateException.class)
+	public void requestingADisabledTransformerConflicts() {
+		service.learn("a b c", 2);
+		ChatLlmRequest request = greedy("a");
+		request.setEngine("transformer");
+		service.chat(request);
+	}
+
+	@Test(expectedExceptions = IllegalArgumentException.class)
+	public void unknownEngineIsRejectedBeforeLearning() {
+		ChatLlmRequest request = greedy("x y");
+		request.setEngine("gpt-9");
+		request.setLearn(true);
+		try {
+			service.chat(request);
+		} finally {
+			assertTrue(store.edges.isEmpty());
+		}
+	}
+
+	@Test
+	public void transformerRepliesCanIncludeAttention() {
+		GraphLanguageModelService both = withTransformer();
+		both.learn("a b c d .", 2, 30);
+		ChatLlmRequest request = greedy("a b");
+		request.setMaxTokens(2);
+		request.setIncludeAttention(true);
+
+		ChatResult result = both.chat(request);
+
+		assertEquals(result.getAttention().size(), result.getTokens().size());
+		assertTrue(result.getAttention().get(0).get(0).containsKey("weight"));
+	}
+
+	@Test
+	public void trainRehearsesWithoutNewText() {
+		GraphLanguageModelService both = withTransformer();
+		both.learn("a b c", 2, 1);
+
+		assertEquals(both.train(7).getSteps(), 7);
+	}
+
+	@Test(expectedExceptions = IllegalStateException.class)
+	public void trainWithoutTransformerConflicts() {
+		service.train(5);
 	}
 }

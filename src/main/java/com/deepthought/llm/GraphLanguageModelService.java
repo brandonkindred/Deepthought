@@ -8,34 +8,36 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import com.deepthought.api.dto.ChatLlmRequest;
+import com.deepthought.llm.transformer.TrainingResult;
+import com.deepthought.llm.transformer.TransformerEngine;
 
 /**
- * Language model whose parameters live in the graph instead of in a dense weight matrix.
+ * Front door of the language model endpoints. Owns what every engine shares (validation,
+ *  tokenization, sampling, repetition penalty, stop conditions) and delegates next-token
+ *  prediction to a {@link LanguageModelEngine}.
  *
- * <h3>Representation</h3>
- * Every token is a {@code Token} node with a stable {@code vector_index}. When token B
- *  occurs within {@code window} positions after token A, the edge {@code (A)-[:PRECEDES]->(B)}
- *  records how often it happened at each distance. Tokens that never occur near each other
- *  get no edge. Token A's vector is assembled on demand: gather A's outgoing edges, sort them
- *  by the target's index and place each edge's value at that index of a vocabulary-wide
- *  vector. Every index without an edge is zero. Adding a word to the vocabulary widens every
- *  vector by one without rewriting any of them, which is the elastic vector of the
- *  QANA-001 provisional applied to text.
- *
- * <h3>Generation</h3>
- * To pick the next token, each of the last {@code context_window} tokens votes with its
- *  edge counts at exactly the distance between it and the position being predicted. Votes are
- *  normalized per voter, weighted by 1/distance and summed into a sparse distribution. Only
- *  the rows of the context tokens are read, never the whole vocabulary, so a step costs the
- *  number of edges on a handful of nodes regardless of how large the model grows.
+ * <h3>Two engines, one corpus</h3>
+ * {@code /learn-llm} feeds the same tokens to both engines:
+ * <ul>
+ * <li>the graph, as {@code PRECEDES} edge counts between {@code Token} nodes. A token's
+ *  vector is assembled on demand from its edges and widens when the vocabulary grows: the
+ *  elastic vector of the QANA-001 provisional applied to text. Instant, exact and
+ *  explainable, but limited to word sequences it has seen;</li>
+ * <li>the transformer, as gradient steps on a small decoder-only model whose vocabulary also
+ *  grows elastically. It attends over a longer context and generalizes.</li>
+ * </ul>
+ * {@code /chat-llm} uses the transformer once it has been trained and the graph until then
+ *  (or whichever the request names).
  */
 @Service
 public class GraphLanguageModelService {
@@ -54,10 +56,23 @@ public class GraphLanguageModelService {
 
 	private static final Set<String> SENTENCE_END = new HashSet<>(java.util.Arrays.asList(".", "!", "?"));
 
-	private final ElasticVectorStore store;
+	public static final String ENGINE_AUTO = "auto";
 
+	private final ElasticVectorStore store;
+	private final GraphEngine graph;
+	private final TransformerEngine transformer;
+
+	/** Graph engine only. */
 	public GraphLanguageModelService(ElasticVectorStore store) {
+		this(store, Optional.<TransformerEngine>empty());
+	}
+
+	/** @param transformer absent when the transformer is disabled */
+	@Autowired
+	public GraphLanguageModelService(ElasticVectorStore store, Optional<TransformerEngine> transformer) {
 		this.store = store;
+		this.graph = new GraphEngine(store);
+		this.transformer = transformer.orElse(null);
 	}
 
 	/**
@@ -70,6 +85,16 @@ public class GraphLanguageModelService {
 	 *         the window is outside {@code [1, MAX_WINDOW]}
 	 */
 	public LearnResult learn(String text, Integer window) {
+		return learn(text, window, null);
+	}
+
+	/**
+	 * Learns {@code text} into the graph, then trains the transformer on it (when enabled).
+	 *
+	 * @param transformer_steps optimizer steps; {@code null} sizes the budget to the text, 0
+	 *        only grows the transformer's vocabulary and keeps the text for rehearsal
+	 */
+	public LearnResult learn(String text, Integer window, Integer transformer_steps) {
 		if (text == null || text.trim().isEmpty()) {
 			throw new IllegalArgumentException("text cannot be empty");
 		}
@@ -84,13 +109,29 @@ public class GraphLanguageModelService {
 		if (tokens.isEmpty()) {
 			throw new IllegalArgumentException("text contains no tokens");
 		}
+		if (transformer_steps != null && (transformer_steps < 0 || transformer_steps > TransformerEngine.MAX_STEPS)) {
+			throw new IllegalArgumentException("transformer_steps must be between 0 and " + TransformerEngine.MAX_STEPS);
+		}
 
 		Set<String> distinct = new LinkedHashSet<>(tokens);
 		List<EdgeUpdate> updates = cooccurrences(tokens, w);
 		int new_tokens = store.learn(distinct, updates);
 		long dimension = store.dimension();
 		log.debug("learned {} tokens ({} new), {} edges, window {}", tokens.size(), new_tokens, updates.size(), w);
-		return new LearnResult(tokens.size(), distinct.size(), new_tokens, updates.size(), w, dimension);
+		TrainingResult training = transformer == null ? null : transformer.learn(tokens, transformer_steps);
+		return new LearnResult(tokens.size(), distinct.size(), new_tokens, updates.size(), w, dimension, training);
+	}
+
+	/**
+	 * Extra transformer training over the replay buffer, without new text.
+	 *
+	 * @throws IllegalStateException if the transformer is disabled or has nothing to rehearse
+	 */
+	public TrainingResult train(int steps) {
+		if (transformer == null) {
+			throw new IllegalStateException("the transformer is disabled (deepthought.transformer.enabled=false)");
+		}
+		return transformer.rehearse(steps);
 	}
 
 	/**
@@ -187,11 +228,11 @@ public class GraphLanguageModelService {
 	}
 
 	/**
-	 * Continues {@code request.prompt} by repeatedly predicting the next token from the
-	 *  trailing context window. See the class comment for the scoring rule. With
+	 * Continues {@code request.prompt} one token at a time with the selected engine. With
 	 *  {@code learn=true} the prompt is learned first, once all options are valid.
 	 *
 	 * @throws IllegalArgumentException if the prompt is empty or an option is out of range
+	 * @throws IllegalStateException if the transformer is requested but unavailable
 	 */
 	public ChatResult chat(ChatLlmRequest request) {
 		if (request == null || request.getPrompt() == null || request.getPrompt().trim().isEmpty()) {
@@ -230,105 +271,107 @@ public class GraphLanguageModelService {
 		}
 		// Learn only after every option is validated: learning commits, so a request rejected
 		//  afterwards would still have changed the model.
+		String engine_name = request.getEngine() == null ? ENGINE_AUTO : request.getEngine().trim().toLowerCase();
+		if (!engine_name.equals(ENGINE_AUTO) && !engine_name.equals(GraphEngine.NAME)
+				&& !engine_name.equals(TransformerEngine.NAME)) {
+			throw new IllegalArgumentException("engine must be auto, graph or transformer");
+		}
 		if (Boolean.TRUE.equals(request.getLearn())) {
 			learn(request.getPrompt(), context_window);
 		}
-		Map<String, Long> known = store.indexesOf(new LinkedHashSet<>(context));
-		List<String> unknown = new ArrayList<>();
-		for (String token : new LinkedHashSet<>(context)) {
-			if (!known.containsKey(token)) {
-				unknown.add(token);
-			}
-		}
+		LanguageModelEngine engine = selectEngine(request.getEngine());
 		List<List<Map<String, Object>>> candidates = include_candidates ? new ArrayList<>() : null;
-		if (known.isEmpty()) {
-			return new ChatResult("", new ArrayList<>(), ChatResult.StopReason.unknown_prompt, unknown, candidates);
-		}
+		List<List<Map<String, Object>>> attention = Boolean.TRUE.equals(request.getIncludeAttention())
+				? new ArrayList<>() : null;
 
-		Random random = temperature > 0.0
-				? (request.getRandomSeed() == null ? new Random() : new Random(request.getRandomSeed()))
-				: null;
-		Map<String, List<ContextEdge>> rows = new HashMap<>();
-		List<String> generated = new ArrayList<>();
-		ChatResult.StopReason reason = ChatResult.StopReason.max_tokens;
+		try (DecodingSession session = engine.open(context, context_window)) {
+			List<String> unknown = session.unknownTokens();
+			if (!session.hasContext()) {
+				return new ChatResult("", new ArrayList<>(), ChatResult.StopReason.unknown_prompt, unknown,
+						candidates, engine.name(), attention);
+			}
+			Random random = temperature > 0.0
+					? (request.getRandomSeed() == null ? new Random() : new Random(request.getRandomSeed()))
+					: null;
+			List<String> generated = new ArrayList<>();
+			ChatResult.StopReason reason = ChatResult.StopReason.max_tokens;
 
-		while (generated.size() < max_tokens) {
-			List<String> window = context.subList(Math.max(0, context.size() - context_window), context.size());
-			loadMissingRows(window, rows);
-			Map<String, Double> distribution = nextTokenDistribution(window, rows, penalty);
-			if (distribution.isEmpty()) {
-				reason = ChatResult.StopReason.no_continuation;
-				break;
+			while (generated.size() < max_tokens) {
+				List<String> window = context.subList(Math.max(0, context.size() - context_window), context.size());
+				Map<String, Double> distribution = applyRepetitionPenalty(session.next(), window, penalty);
+				if (distribution.isEmpty()) {
+					reason = ChatResult.StopReason.no_continuation;
+					break;
+				}
+				if (candidates != null) {
+					candidates.add(topCandidates(distribution, CANDIDATES_PER_STEP));
+				}
+				if (attention != null) {
+					List<Map<String, Object>> step = session.attention();
+					attention.add(step == null ? Collections.<Map<String, Object>>emptyList() : step);
+				}
+				String next = random == null ? argmax(distribution) : sample(distribution, temperature, top_k, random);
+				generated.add(next);
+				context.add(next);
+				session.append(next);
+				if (stop_at_sentence_end && SENTENCE_END.contains(next)) {
+					reason = ChatResult.StopReason.sentence_end;
+					break;
+				}
 			}
-			if (candidates != null) {
-				candidates.add(topCandidates(distribution, CANDIDATES_PER_STEP));
-			}
-			String next = random == null ? argmax(distribution) : sample(distribution, temperature, top_k, random);
-			generated.add(next);
-			context.add(next);
-			if (stop_at_sentence_end && SENTENCE_END.contains(next)) {
-				reason = ChatResult.StopReason.sentence_end;
-				break;
-			}
-		}
-		return new ChatResult(TextTokenizer.detokenize(generated), generated, reason, unknown, candidates);
-	}
-
-	private void loadMissingRows(List<String> window, Map<String, List<ContextEdge>> rows) {
-		Set<String> missing = new LinkedHashSet<>();
-		for (String token : window) {
-			if (!rows.containsKey(token)) {
-				missing.add(token);
-			}
-		}
-		if (missing.isEmpty()) {
-			return;
-		}
-		Map<String, List<ContextEdge>> loaded = store.outgoingEdges(missing);
-		for (String token : missing) {
-			List<ContextEdge> edges = loaded.get(token);
-			rows.put(token, edges == null ? Collections.<ContextEdge>emptyList() : edges);
+			return new ChatResult(TextTokenizer.detokenize(generated), generated, reason, unknown, candidates,
+					engine.name(), attention);
 		}
 	}
 
 	/**
-	 * Scores candidate next tokens. The token {@code k} positions back from the end of
-	 *  {@code window} (k = 1 for the last token) votes with its edge counts at distance
-	 *  {@code k}, normalized to sum to one, weighted by {@code 1/k}. Tokens already in the
-	 *  window have their score divided by {@code penalty}. Returns a distribution summing to
-	 *  one, or an empty map when no voter has edges at its distance.
+	 * {@code auto} (or {@code null}): the transformer once it has been trained, the graph
+	 *  otherwise.
+	 *
+	 * @throws IllegalArgumentException for an unknown engine name
+	 * @throws IllegalStateException if the transformer is named but disabled or untrained
 	 */
-	static Map<String, Double> nextTokenDistribution(List<String> window, Map<String, List<ContextEdge>> rows,
+	LanguageModelEngine selectEngine(String name) {
+		String requested = name == null ? ENGINE_AUTO : name.trim().toLowerCase();
+		if (requested.equals(GraphEngine.NAME)) {
+			return graph;
+		}
+		if (requested.equals(TransformerEngine.NAME)) {
+			if (transformer == null) {
+				throw new IllegalStateException("the transformer is disabled (deepthought.transformer.enabled=false)");
+			}
+			if (!transformer.isReady()) {
+				throw new IllegalStateException("the transformer has not been trained yet; call /learn-llm first");
+			}
+			return transformer;
+		}
+		if (requested.equals(ENGINE_AUTO)) {
+			return transformer != null && transformer.isReady() ? transformer : graph;
+		}
+		throw new IllegalArgumentException("engine must be auto, graph or transformer");
+	}
+
+	/**
+	 * Divides the probability of every token already in {@code window} by {@code penalty} and
+	 *  renormalizes. A penalty of 1 returns the distribution unchanged.
+	 */
+	static Map<String, Double> applyRepetitionPenalty(Map<String, Double> distribution, List<String> window,
 			double penalty) {
-		Map<String, Double> scores = new HashMap<>();
-		for (int k = 1; k <= window.size(); k++) {
-			List<ContextEdge> edges = rows.get(window.get(window.size() - k));
-			if (edges == null || edges.isEmpty()) {
-				continue;
-			}
-			long total = 0;
-			for (ContextEdge edge : edges) {
-				total += edge.countAt(k);
-			}
-			if (total == 0) {
-				continue;
-			}
-			double vote = 1.0 / k;
-			for (ContextEdge edge : edges) {
-				long c = edge.countAt(k);
-				if (c > 0) {
-					scores.merge(edge.getTarget(), vote * c / total, Double::sum);
-				}
+		if (penalty <= 1.0 || distribution.isEmpty()) {
+			return distribution;
+		}
+		Map<String, Double> scores = new HashMap<>(distribution);
+		for (String token : new HashSet<>(window)) {
+			Double score = scores.get(token);
+			if (score != null) {
+				scores.put(token, score / penalty);
 			}
 		}
-		if (penalty > 1.0) {
-			for (String token : new HashSet<>(window)) {
-				Double score = scores.get(token);
-				if (score != null) {
-					scores.put(token, score / penalty);
-				}
-			}
-		}
+		return normalize(scores);
+	}
+
+	/** Scales non-negative scores to sum to one; empty when they sum to zero. */
+	static Map<String, Double> normalize(Map<String, Double> scores) {
 		double sum = 0.0;
 		for (double s : scores.values()) {
 			sum += s;
