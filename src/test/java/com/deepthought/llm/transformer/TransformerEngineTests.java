@@ -1,0 +1,170 @@
+package com.deepthought.llm.transformer;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertTrue;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.Test;
+
+import com.deepthought.llm.DecodingSession;
+import com.deepthought.llm.TextTokenizer;
+
+@Test(groups = "Regression")
+public class TransformerEngineTests {
+
+	private InMemoryTransformerCheckpointStore store;
+	private TransformerEngine engine;
+
+	static TransformerConfig small() {
+		return new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 64, 3L);
+	}
+
+	@BeforeMethod
+	public void setUp() {
+		store = new InMemoryTransformerCheckpointStore();
+		engine = new TransformerEngine(small(), store);
+	}
+
+	private static List<String> tokens(String text) {
+		return TextTokenizer.tokenize(text);
+	}
+
+	@Test
+	public void untrainedEngineIsNotReadyAndRefusesToDecode() {
+		assertFalse(engine.isReady());
+		try {
+			engine.open(tokens("hello"), 4);
+			throw new AssertionError("expected IllegalStateException");
+		} catch (IllegalStateException expected) {
+			// not trained yet
+		}
+	}
+
+	@Test
+	public void learningTrainsSavesAndBecomesReady() {
+		TrainingResult result = engine.learn(tokens("the cat sat on the mat ."), 50);
+
+		assertEquals(result.getSteps(), 50);
+		assertEquals(result.getVocabSize(), 6);
+		assertEquals(result.getNewTokens(), 6);
+		assertTrue(result.getFinalLoss() < result.getInitialLoss());
+		assertEquals(result.getReplaySequences(), 1);
+		assertTrue(engine.isReady());
+		assertEquals(store.saves(), 1);
+	}
+
+	@Test
+	public void zeroStepsOnlyGrowsTheVocabulary() {
+		TrainingResult result = engine.learn(tokens("a b c"), 0);
+
+		assertEquals(result.getSteps(), 0);
+		assertNull(result.getInitialLoss());
+		assertEquals(result.getVocabSize(), 3);
+		assertFalse(engine.isReady());
+	}
+
+	@Test
+	public void decodingContinuesALearnedSentence() {
+		engine.learn(tokens("the quick brown fox jumps over the lazy dog ."), 200);
+
+		try (DecodingSession session = engine.open(tokens("the quick brown"), 4)) {
+			assertTrue(session.hasContext());
+			Map<String, Double> next = session.next();
+			assertEquals(best(next), "fox");
+			assertEquals(next.values().stream().mapToDouble(Double::doubleValue).sum(), 1.0, 1e-9);
+			List<Map<String, Object>> attention = session.attention();
+			assertNotNull(attention);
+			assertTrue(attention.size() <= TransformerEngine.ATTENTION_TOP);
+			session.append("fox");
+			assertEquals(best(session.next()), "jumps");
+		}
+	}
+
+	@Test
+	public void unknownPromptTokensAreReportedAndSkipped() {
+		engine.learn(tokens("a b c"), 5);
+
+		try (DecodingSession session = engine.open(tokens("zebra a quark zebra"), 4)) {
+			assertEquals(session.unknownTokens(), Arrays.asList("zebra", "quark"));
+			assertTrue(session.hasContext());
+		}
+		try (DecodingSession session = engine.open(tokens("zebra"), 4)) {
+			assertFalse(session.hasContext());
+		}
+	}
+
+	@Test
+	public void checkpointSurvivesARestart() {
+		engine.learn(tokens("one two three four five ."), 100);
+		Map<String, Double> before;
+		try (DecodingSession session = engine.open(tokens("one two"), 4)) {
+			before = session.next();
+		}
+
+		TransformerEngine restarted = new TransformerEngine(small(), store);
+
+		assertTrue(restarted.isReady());
+		try (DecodingSession session = restarted.open(tokens("one two"), 4)) {
+			Map<String, Double> after = session.next();
+			assertEquals(best(after), best(before));
+			assertEquals(after.get("three"), before.get("three"), 1e-4);
+		}
+		TrainingResult more = restarted.rehearse(5);
+		assertEquals(more.getReplaySequences(), 1, "replay buffer is checkpointed too");
+	}
+
+	@Test
+	public void laterTextExtendsTheVocabularyWithoutLosingEarlierText() {
+		engine.learn(tokens("red apples are sweet ."), 150);
+		engine.learn(tokens("green limes are sour ."), 150);
+
+		try (DecodingSession session = engine.open(tokens("red apples are"), 4)) {
+			assertEquals(best(session.next()), "sweet");
+		}
+		try (DecodingSession session = engine.open(tokens("green limes are"), 4)) {
+			assertEquals(best(session.next()), "sour");
+		}
+	}
+
+	@Test
+	public void aPhraseFromMidTextIsContinuedFromThePromptStart() {
+		// "the dog" never opens the text, but a prompt always starts at position 0
+		engine.learn(tokens("the cat sat on the mat . the dog sat on the rug ."), 300);
+
+		try (DecodingSession session = engine.open(tokens("the dog sat on the"), 4)) {
+			assertEquals(best(session.next()), "rug");
+		}
+		try (DecodingSession session = engine.open(tokens("the cat sat on the"), 4)) {
+			assertEquals(best(session.next()), "mat");
+		}
+	}
+
+	@Test(expectedExceptions = IllegalStateException.class)
+	public void rehearsingNothingIsRefused() {
+		engine.rehearse(10);
+	}
+
+	@Test(expectedExceptions = IllegalArgumentException.class)
+	public void rejectsTooManySteps() {
+		engine.learn(tokens("a b"), TransformerEngine.MAX_STEPS + 1);
+	}
+
+	@Test
+	public void embeddingIsExposedForKnownTokens() {
+		engine.learn(tokens("a b"), 1);
+
+		assertEquals(engine.embedding("a").length, 16);
+		assertNull(engine.embedding("zzz"));
+	}
+
+	private static String best(Map<String, Double> distribution) {
+		return distribution.entrySet().stream().max(Map.Entry.comparingByValue()).get().getKey();
+	}
+}

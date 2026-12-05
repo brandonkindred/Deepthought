@@ -1,0 +1,48 @@
+package com.deepthought.config;
+
+import org.neo4j.ogm.session.SessionFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import com.deepthought.llm.transformer.Neo4jTransformerCheckpointStore;
+import com.deepthought.llm.transformer.TransformerCheckpointStore;
+import com.deepthought.llm.transformer.TransformerConfig;
+import com.deepthought.llm.transformer.TransformerEngine;
+
+/**
+ * Wires the transformer behind {@code /chat-llm}. Every setting has a default, so nothing
+ *  needs configuring; set {@code deepthought.transformer.enabled=false} to serve the graph
+ *  engine alone. Shape settings only apply to a model trained from scratch: a saved checkpoint
+ *  keeps the shape it was trained with.
+ */
+@Configuration
+@ConditionalOnProperty(name = "deepthought.transformer.enabled", havingValue = "true", matchIfMissing = true)
+public class TransformerConfiguration {
+
+	@Bean
+	public TransformerConfig transformerConfig(
+			@Value("${deepthought.transformer.d-model:64}") int d_model,
+			@Value("${deepthought.transformer.heads:4}") int heads,
+			@Value("${deepthought.transformer.layers:2}") int layers,
+			@Value("${deepthought.transformer.block-size:32}") int block_size,
+			@Value("${deepthought.transformer.learning-rate:0.003}") double learning_rate,
+			@Value("${deepthought.transformer.batch-size:8}") int batch_size,
+			@Value("${deepthought.transformer.max-vocab:50000}") int max_vocab,
+			@Value("${deepthought.transformer.replay-capacity:1024}") int replay_capacity,
+			@Value("${deepthought.transformer.seed:1234}") long seed) {
+		return new TransformerConfig(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab,
+				replay_capacity, seed);
+	}
+
+	@Bean
+	public TransformerCheckpointStore transformerCheckpointStore(SessionFactory session_factory) {
+		return new Neo4jTransformerCheckpointStore(session_factory);
+	}
+
+	@Bean
+	public TransformerEngine transformerEngine(TransformerConfig config, TransformerCheckpointStore store) {
+		return new TransformerEngine(config, store);
+	}
+}

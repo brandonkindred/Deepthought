@@ -13,7 +13,7 @@ public class ChatLlmRequest {
 	@Schema(description = "Maximum tokens to generate (1-500)", example = "40", defaultValue = "40")
 	private Integer max_tokens;
 
-	@Schema(description = "How many trailing tokens vote on the next token (1-16); match the learning window", example = "4", defaultValue = "4")
+	@Schema(description = "Graph engine: how many trailing tokens vote on the next token (1-16), match the learning window. Both engines: the span the repetition penalty looks back over", example = "4", defaultValue = "4")
 	private Integer context_window;
 
 	@Schema(description = "Sampling temperature; 0 picks the most probable token every step", example = "0.7", defaultValue = "0.7")
@@ -36,6 +36,12 @@ public class ChatLlmRequest {
 
 	@Schema(description = "Return the top candidates considered at each step", example = "false", defaultValue = "false")
 	private Boolean include_candidates;
+
+	@Schema(description = "auto (transformer once trained, else graph), transformer or graph", example = "auto", defaultValue = "auto")
+	private String engine;
+
+	@Schema(description = "Return, per step, the context tokens the transformer attended to most (empty lists for the graph engine)", example = "false", defaultValue = "false")
+	private Boolean include_attention;
 
 	public ChatLlmRequest() {}
 
@@ -89,4 +95,13 @@ public class ChatLlmRequest {
 	public Boolean getIncludeCandidates() { return include_candidates; }
 	@JsonProperty("include_candidates")
 	public void setIncludeCandidates(Boolean include_candidates) { this.include_candidates = include_candidates; }
+
+	@JsonProperty("engine")
+	public String getEngine() { return engine; }
+	public void setEngine(String engine) { this.engine = engine; }
+
+	@JsonProperty("include_attention")
+	public Boolean getIncludeAttention() { return include_attention; }
+	@JsonProperty("include_attention")
+	public void setIncludeAttention(Boolean include_attention) { this.include_attention = include_attention; }
 }

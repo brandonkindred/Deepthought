@@ -50,12 +50,13 @@ src/main/java/
     │   ├── LanguageModelController.java          # /llm/*
     │   ├── LogisticRegressionController.java     # /lr/*
     │   ├── ImageIngestionController.java         # /images/*
-    │   ├── GraphLanguageModelController.java     # /learn-llm, /chat-llm, /vector-llm
+    │   ├── GraphLanguageModelController.java     # /learn-llm, /chat-llm, /train-llm, /vector-llm
     │   ├── TokenSample.java
     │   └── dto/
     │       ├── ImageIngestRequest.java
     │       ├── LearnLlmRequest.java
-    │       └── ChatLlmRequest.java
+    │       ├── ChatLlmRequest.java
+    │       └── TrainLlmRequest.java
     ├── brain/
     │   ├── Brain.java                # Core prediction/learning orchestrator
     │   ├── QLearn.java               # Q-learning algorithm
@@ -66,19 +67,29 @@ src/main/java/
     │   └── LogisticRegressionService.java
     ├── config/
     │   ├── Neo4jConfiguration.java   # Neo4j session/transaction setup
+    │   ├── TransformerConfiguration.java  # deepthought.transformer.* -> TransformerEngine bean
     │   └── ConfigService.java        # (dormant helper, not wired in)
     ├── db/
     │   ├── DataDecomposer.java       # JSON-to-Token decomposition
     │   └── VocabularyWeights.java
     ├── image/
     │   └── ImageProcessingService.java
-    ├── llm/                          # Graph language model (see docs/GRAPH_LANGUAGE_MODEL.md)
-    │   ├── GraphLanguageModelService.java  # learn / chat / vector
+    ├── llm/                          # Language model (see docs/GRAPH_LANGUAGE_MODEL.md)
+    │   ├── GraphLanguageModelService.java  # learn / chat / train / vector; shared sampling loop
+    │   ├── LanguageModelEngine.java  # Engine interface: context -> next-token distribution
+    │   ├── DecodingSession.java      # One generation in progress (next / append / attention)
+    │   ├── GraphEngine.java          # PRECEDES edge-voting engine
     │   ├── ElasticVector.java        # Sparse vector assembled from edges
     │   ├── ElasticVectorStore.java   # Persistence interface
     │   ├── Neo4jElasticVectorStore.java    # Cypher implementation
     │   ├── TextTokenizer.java
-    │   └── ContextEdge.java, EdgeUpdate.java, *Result.java
+    │   ├── ContextEdge.java, EdgeUpdate.java, *Result.java
+    │   └── transformer/              # Pure-Java decoder-only transformer engine
+    │       ├── TransformerModel.java # Forward/backward/AdamW, elastic vocabulary, serialization
+    │       ├── TransformerEngine.java# Training, replay buffer, locking, checkpointing
+    │       ├── TransformerConfig.java
+    │       ├── TransformerCheckpointStore.java (+ Neo4j / InMemory impls)
+    │       └── TrainingResult.java
     ├── models/                       # Neo4j entities
     │   ├── Token.java
     │   ├── Vocabulary.java
@@ -120,6 +131,7 @@ src/test/java/
     ├── image/
     │   └── ImageProcessingServiceTests.java
     ├── llm/                          # Uses InMemoryElasticVectorStore, no Neo4j needed
+    │   └── transformer/              # Gradient check, training, checkpoint round-trip
     ├── models/                       # Entity tests
     │   ├── VocabularyTests.java
     │   ├── MemoryRecordTokenTests.java
@@ -150,12 +162,14 @@ but kept explicit).
 (MemoryRecord) -[PREDICTION {weight}]-> (Token)
 (Token {vector_index}) -[PRECEDES {offsets, count, weight}]-> (Token)   # graph LM
 (VectorSpace {name, dimension})                                         # graph LM index counter
+(TransformerModel {name, checkpoint, bytes, updated_at})                # transformer checkpoint (Base64 gzip)
 ```
 
 - **Token** nodes hold a `value` string (e.g., "button", "click")
 - **TokenWeight** edges store learned weights (0.0–1.0) between tokens
 - **MemoryRecord** nodes store prediction context (inputs, outputs, policy matrix)
 - **Prediction** edges link memory records to predicted tokens with confidence weights
+- **TransformerModel** holds the transformer's weights, vocabulary and replay buffer. `/chat-llm` uses the transformer once trained (`engine`: `auto` | `transformer` | `graph`)
 - **PRECEDES** edges belong to the graph language model: `offsets[d-1]` counts how often the target followed the source at distance `d`. A token's vector is its outgoing edges sorted by target `vector_index`, with zeros elsewhere. The LM shares `Token` nodes with `/rl` but never touches `HAS_RELATED_TOKEN`
 
 ### Request Flow
@@ -182,8 +196,9 @@ but kept explicit).
 | POST | `/rl/predict` | Generate prediction from JSON input + output labels |
 | POST | `/rl/learn` | Apply learning feedback for a memory record |
 | POST | `/rl/train` | Train on labeled JSON data |
-| POST | `/learn-llm` | Learn raw text into `PRECEDES` edges (JSON `{text, window}`) |
-| POST | `/chat-llm` | Continue a prompt from the learned graph (JSON `{prompt, ...}`) |
+| POST | `/learn-llm` | Learn raw text into `PRECEDES` edges and train the transformer (JSON `{text, window, transformer_steps}`) |
+| POST | `/chat-llm` | Continue a prompt with the transformer or graph engine (JSON `{prompt, engine, ...}`) |
+| POST | `/train-llm` | More transformer steps over its replay buffer (JSON `{steps}`) |
 | GET | `/vector-llm` | A token's elastic vector, sparse or dense |
 
 ## Configuration
@@ -232,6 +247,8 @@ Spring also reads the connection from the environment, so `application.propertie
 
 - **Adding a new API endpoint:** `src/main/java/com/deepthought/api/`
 - **Modifying prediction/learning logic:** `src/main/java/com/deepthought/brain/Brain.java`
+- **Adding a language model engine:** implement `llm/LanguageModelEngine` and register it in `GraphLanguageModelService.selectEngine`
+- **Changing the transformer:** `llm/transformer/TransformerModel.java`; keep `TransformerModelTests.analyticGradientsMatchFiniteDifferences` green and bump `FORMAT_VERSION` if the checkpoint layout changes
 - **Adding a new entity/relationship:** `src/main/java/com/deepthought/models/` and `src/main/java/com/deepthought/models/edges/`
 - **Adding a new repository query:** `src/main/java/com/deepthought/models/repository/`
 - **Changing Neo4j config:** `src/main/java/com/deepthought/config/Neo4jConfiguration.java`

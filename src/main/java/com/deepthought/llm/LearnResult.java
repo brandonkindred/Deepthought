@@ -1,10 +1,13 @@
 package com.deepthought.llm;
 
+import com.deepthought.llm.transformer.TrainingResult;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 import io.swagger.v3.oas.annotations.media.Schema;
 
 /** Outcome of learning one piece of text. */
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public final class LearnResult {
 
 	private final int token_count;
@@ -13,8 +16,15 @@ public final class LearnResult {
 	private final int edges_updated;
 	private final int window;
 	private final long dimension;
+	private final TrainingResult transformer;
 
 	public LearnResult(int token_count, int unique_tokens, int new_tokens, int edges_updated, int window, long dimension) {
+		this(token_count, unique_tokens, new_tokens, edges_updated, window, dimension, null);
+	}
+
+	public LearnResult(int token_count, int unique_tokens, int new_tokens, int edges_updated, int window, long dimension,
+			TrainingResult transformer) {
+		this.transformer = transformer;
 		this.token_count = token_count;
 		this.unique_tokens = unique_tokens;
 		this.new_tokens = new_tokens;
@@ -57,5 +67,11 @@ public final class LearnResult {
 	@JsonProperty("dimension")
 	public long getDimension() {
 		return dimension;
+	}
+
+	@Schema(description = "Transformer training on this text; absent when the transformer is disabled")
+	@JsonProperty("transformer")
+	public TrainingResult getTransformer() {
+		return transformer;
 	}
 }

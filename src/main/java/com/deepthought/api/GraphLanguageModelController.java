@@ -19,19 +19,22 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.deepthought.api.dto.ChatLlmRequest;
 import com.deepthought.api.dto.LearnLlmRequest;
+import com.deepthought.api.dto.TrainLlmRequest;
 import com.deepthought.llm.ChatResult;
 import com.deepthought.llm.GraphLanguageModelService;
 import com.deepthought.llm.LearnResult;
 import com.deepthought.llm.TokenVectorResult;
+import com.deepthought.llm.transformer.TrainingResult;
 
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Schema;
 
 /**
- * Endpoints for the graph language model: learn from raw text, chat against what was
- *  learned, and inspect any token's elastic vector. Lives beside the reinforcement-learning
- *  endpoints and shares their {@code Token} nodes, but uses its own {@code PRECEDES} edges,
- *  so neither model changes the other's weights.
+ * Endpoints for the language model: learn from raw text (into the graph and the transformer),
+ *  chat against what was learned, keep training the transformer, and inspect any token's
+ *  elastic vector. Lives beside the reinforcement-learning endpoints and shares their
+ *  {@code Token} nodes, but uses its own {@code PRECEDES} edges, so neither model changes the
+ *  other's weights.
  */
 @RestController
 public class GraphLanguageModelController {
@@ -51,12 +54,26 @@ public class GraphLanguageModelController {
 		if (request == null) {
 			throw new IllegalArgumentException("request body is required");
 		}
-		return graph_language_model.learn(request.getText(), request.getWindow());
+		return graph_language_model.learn(request.getText(), request.getWindow(), request.getTransformerSteps());
 	}
 
-	@Operation(summary = "Continue a prompt from the learned graph",
-			description = "Predicts one token at a time: each of the last `context_window` tokens votes with its edge "
-					+ "counts at its distance from the next position. Only the context tokens' edges are read.",
+	@Operation(summary = "Keep training the transformer",
+			description = "Runs more optimizer steps over the transformer's replay buffer (a uniform sample of every "
+					+ "text learned so far) without adding new text. Use it when a reply still reads undertrained.",
+			tags = { "Graph Language Model" })
+	@RequestMapping(value = "/train-llm", method = RequestMethod.POST,
+			consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+	public @ResponseBody TrainingResult train(@RequestBody TrainLlmRequest request) {
+		if (request == null || request.getSteps() == null) {
+			throw new IllegalArgumentException("steps is required");
+		}
+		return graph_language_model.train(request.getSteps());
+	}
+
+	@Operation(summary = "Continue a prompt",
+			description = "Predicts one token at a time. engine=transformer runs the decoder-only transformer over the "
+					+ "last block_size tokens; engine=graph lets each of the last `context_window` tokens vote with its "
+					+ "PRECEDES edge counts. engine=auto (default) uses the transformer once it has been trained.",
 			tags = { "Graph Language Model" })
 	@RequestMapping(value = "/chat-llm", method = RequestMethod.POST,
 			consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
@@ -93,6 +110,14 @@ public class GraphLanguageModelController {
 	@ResponseBody
 	public Map<String, String> handleIllegalArgument(IllegalArgumentException e) {
 		log.debug("rejecting graph language model request: {}", e.getMessage());
+		return error(e.getMessage());
+	}
+
+	@ExceptionHandler(IllegalStateException.class)
+	@ResponseStatus(HttpStatus.CONFLICT)
+	@ResponseBody
+	public Map<String, String> handleIllegalState(IllegalStateException e) {
+		log.debug("graph language model not ready: {}", e.getMessage());
 		return error(e.getMessage());
 	}
 
