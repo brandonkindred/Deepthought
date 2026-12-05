@@ -301,4 +301,55 @@ public class TransformerModelTests {
 	public void cacheSlideBeyondTheBlockIsRejected() {
 		new TransformerConfig(8, 2, 1, 4, 1e-2, 1, 10, 0, 1L, 0, 5);
 	}
+
+	// ---- checkpoint format ----
+
+	@Test
+	public void checkpointKeepsTokensLongerThanWriteUtfAllows() throws Exception {
+		StringBuilder huge = new StringBuilder();
+		for (int i = 0; i < 70_000; i++) {
+			huge.append('a');
+		}
+		TransformerModel model = modelWith(huge.toString(), "naïve", "日本", "x");
+		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+		model.write(new DataOutputStream(bytes));
+
+		TransformerModel restored = TransformerModel.read(
+				new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())), tiny());
+
+		assertEquals(restored.vocabulary(), model.vocabulary());
+		assertEquals(restored.idOf("日本"), 2);
+	}
+
+	@Test
+	public void versionOneCheckpointsStillLoad() throws Exception {
+		TransformerModel model = modelWith("x", "y", "z");
+		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+		DataOutputStream out = new DataOutputStream(bytes);
+		// the version 1 layout, as the first release wrote it
+		out.writeInt(1);
+		out.writeInt(8);
+		out.writeInt(2);
+		out.writeInt(2);
+		out.writeInt(6);
+		out.writeLong(0);
+		out.writeInt(3);
+		for (String token : model.vocabulary()) {
+			out.writeUTF(token);
+		}
+		for (TransformerModel.Param p : model.parameters()) {
+			out.writeUTF(p.name);
+			out.writeInt(p.w.length);
+			for (double w : p.w) {
+				out.writeFloat((float) w);
+			}
+		}
+
+		TransformerModel restored = TransformerModel.read(
+				new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())), tiny());
+
+		assertEquals(restored.vocabulary(), Arrays.asList("x", "y", "z"));
+		assertEquals(restored.nextTokenProbabilities(new int[] { 0, 1 })[2],
+				model.nextTokenProbabilities(new int[] { 0, 1 })[2], 1e-4);
+	}
 }

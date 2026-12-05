@@ -262,7 +262,7 @@ public class TransformerEngine implements LanguageModelEngine {
 		private final List<String> unknown = new ArrayList<>();
 		private final List<Integer> ids = new ArrayList<>();
 		private final TransformerModel.KVCache cache = model.newCache();
-		private final int slide = Math.min(config.effectiveCacheSlide(), model.blockSize());
+		private final int slide = cacheSlide();
 		/** Ids appended since the last {@link #next()}, not yet in the cache. */
 		private final List<Integer> pending = new ArrayList<>();
 		private boolean primed = false;
@@ -371,6 +371,15 @@ public class TransformerEngine implements LanguageModelEngine {
 				lock.readLock().unlock();
 			}
 		}
+	}
+
+	/**
+	 * KV-cache slide for the current model. Taken from the model's own config: a restored
+	 *  checkpoint keeps its block size, which may differ from the configured one that the
+	 *  default slide would otherwise be derived from. Caller holds a lock.
+	 */
+	int cacheSlide() {
+		return Math.min(model.config().effectiveCacheSlide(), model.blockSize());
 	}
 
 	/** The live model, for tests in this package. */

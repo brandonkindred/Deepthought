@@ -231,4 +231,20 @@ public class TransformerEngineTests {
 		assertEquals(TransformerConfig.defaults().effectiveCacheSlide(), 8);
 		assertEquals(new TransformerConfig(8, 2, 1, 3, 1e-2, 1, 10, 0, 1L).effectiveCacheSlide(), 1);
 	}
+
+	@Test
+	public void defaultCacheSlideFollowsTheRestoredBlockSize() {
+		TransformerEngine original = new TransformerEngine(
+				new TransformerConfig(8, 2, 1, 8, 1e-2, 2, 100, 8, 1L), store);
+		original.learn(tokens("a b c d"), 2);
+		assertEquals(original.cacheSlide(), 2);   // 8 / 4
+
+		// restarted with a larger configured block: the checkpoint's 8 still governs
+		TransformerEngine restarted = new TransformerEngine(
+				new TransformerConfig(8, 2, 1, 32, 1e-2, 2, 100, 8, 1L), store);
+
+		assertTrue(restarted.isReady());
+		assertEquals(restarted.model().blockSize(), 8);
+		assertEquals(restarted.cacheSlide(), 2, "not 32 / 4 = 8, which would re-prime from one token");
+	}
 }

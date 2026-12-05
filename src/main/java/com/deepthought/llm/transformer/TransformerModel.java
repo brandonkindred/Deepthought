@@ -3,6 +3,7 @@ package com.deepthought.llm.transformer;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -39,7 +40,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class TransformerModel {
 
-	static final int FORMAT_VERSION = 1;
+	/**
+	 * 2: vocabulary tokens are length-prefixed UTF-8, so a token can be longer than the 65,535
+	 *  bytes {@code writeUTF} allows. 1: tokens were {@code writeUTF}; still readable.
+	 */
+	static final int FORMAT_VERSION = 2;
 	private static final double LN_EPS = 1e-5;
 	private static final double INIT_STD = 0.02;
 	private static final double BETA1 = 0.9;
@@ -946,7 +951,9 @@ public final class TransformerModel {
 		out.writeLong(trained_steps);
 		out.writeInt(V);
 		for (String token : vocab) {
-			out.writeUTF(token);
+			byte[] utf8 = token.getBytes(StandardCharsets.UTF_8);
+			out.writeInt(utf8.length);
+			out.write(utf8);
 		}
 		for (Param p : params) {
 			out.writeUTF(p.name);
@@ -963,7 +970,7 @@ public final class TransformerModel {
 	 */
 	public static TransformerModel read(DataInputStream in, TransformerConfig settings) throws IOException {
 		int version = in.readInt();
-		if (version != FORMAT_VERSION) {
+		if (version != 1 && version != FORMAT_VERSION) {
 			throw new IOException("unsupported transformer checkpoint version " + version);
 		}
 		int c = in.readInt();
@@ -975,7 +982,13 @@ public final class TransformerModel {
 		int v = in.readInt();
 		List<String> tokens = new ArrayList<>(v);
 		for (int i = 0; i < v; i++) {
-			tokens.add(in.readUTF());
+			if (version == 1) {
+				tokens.add(in.readUTF());
+			} else {
+				byte[] utf8 = new byte[in.readInt()];
+				in.readFully(utf8);
+				tokens.add(new String(utf8, StandardCharsets.UTF_8));
+			}
 		}
 		// grow without the max_vocab cap: a checkpoint keeps every token it was trained with
 		model.vocab.addAll(tokens);
