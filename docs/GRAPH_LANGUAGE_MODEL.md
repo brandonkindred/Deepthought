@@ -95,6 +95,7 @@ size. `include_candidates=true` returns the top 5 choices per step for inspectio
 | batch | 8 sequences | `deepthought.transformer.batch-size` |
 | vocabulary cap | 50,000 | `deepthought.transformer.max-vocab` |
 | replay buffer | 1,024 sequences | `deepthought.transformer.replay-capacity` |
+| training threads | one per core (`0`) | `deepthought.transformer.threads` |
 
 Pre-LayerNorm blocks (causal multi-head self-attention, then a 4x GELU MLP), learned
 positional embeddings, and an output layer tied to the token embeddings plus a bias. That
@@ -155,10 +156,28 @@ transformer's answer to the graph's "which edges voted".
 
 ### Cost
 
-Training is CPU-bound and single-threaded. On a 4-core cloud VM the default model ran
-30–50 ms per step (batch 8, 11-word vocabulary; the higher figure is before the JIT warms
-up), so the 256-step cap is roughly 10 s. The output
-layer grows with the vocabulary, so a 10k-word vocabulary costs several times more per step.
+Training is CPU-bound. Each step spreads its batch over worker threads, one contiguous
+slice per worker (at most one per sequence, so batch size caps the useful thread count).
+Each worker runs forward and backward into its own gradient buffers while only reading the
+weights. The buffers are then summed in worker order, and clipping and AdamW run once on
+the total. The slices, the order of accumulation and the order of the sum are all fixed, so
+a step is deterministic for a given thread count. Different thread counts differ only in
+floating-point rounding (`parallelGradientsEqualSerialGradients` checks to 1e-12). Each
+extra worker holds one gradient copy, about 8 bytes × parameters, which is 6 MB at a
+10k-word vocabulary.
+
+Milliseconds per step for the default model (batch 8) on a 4-core cloud VM:
+
+| vocabulary | 1 thread | 4 threads | speedup |
+|---:|---:|---:|---:|
+| 50 | 45 | 23 | 2.0× |
+| 2,000 | 85 | 38 | 2.3× |
+| 10,000 | 335 | 105 | 3.2× |
+
+Speedup grows with the vocabulary because the per-sequence output layer dominates more of
+each step. With a small vocabulary, thread hand-off and the serial optimizer step take a
+larger share. At 10k words the 256-step cap is about 27 s. There's no KV cache for
+generation yet.
 
 ## Concurrency and transactions
 

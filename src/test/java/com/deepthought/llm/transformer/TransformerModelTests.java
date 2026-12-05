@@ -164,4 +164,89 @@ public class TransformerModelTests {
 		}
 		return best;
 	}
+
+	// ---- parallel training ----
+
+	private static TransformerModel threaded(int threads, String... tokens) {
+		TransformerModel model = new TransformerModel(new TransformerConfig(8, 2, 2, 6, 1e-2, 4, 100, 16, 7L, threads));
+		model.addTokens(Arrays.asList(tokens));
+		return model;
+	}
+
+	private static List<int[]> batchOf(int size, int vocab, long seed) {
+		java.util.Random random = new java.util.Random(seed);
+		List<int[]> batch = new ArrayList<>();
+		for (int b = 0; b < size; b++) {
+			int[] seq = new int[2 + random.nextInt(6)];   // uneven lengths, so slices differ in work
+			for (int i = 0; i < seq.length; i++) {
+				seq[i] = random.nextInt(vocab);
+			}
+			batch.add(seq);
+		}
+		return batch;
+	}
+
+	@Test
+	public void parallelGradientsEqualSerialGradients() {
+		TransformerModel serial = threaded(1, "a", "b", "c", "d", "e");
+		TransformerModel parallel = threaded(4, "a", "b", "c", "d", "e");
+		List<int[]> batch = batchOf(7, 5, 3);   // 7 items over 4 workers: uneven slices
+
+		double serial_loss = serial.trainStep(batch);
+		double parallel_loss = parallel.trainStep(batch);
+
+		assertEquals(parallel_loss, serial_loss, 1e-12);
+		for (int i = 0; i < serial.parameters().size(); i++) {
+			double[] s = serial.parameters().get(i).g;
+			double[] p = parallel.parameters().get(i).g;
+			for (int j = 0; j < s.length; j++) {
+				assertEquals(p[j], s[j], 1e-12, serial.parameters().get(i).name + "[" + j + "]");
+			}
+		}
+	}
+
+	@Test
+	public void parallelTrainingIsDeterministicForAThreadCount() {
+		TransformerModel first = threaded(3, "a", "b", "c", "d");
+		TransformerModel second = threaded(3, "a", "b", "c", "d");
+
+		for (int step = 0; step < 20; step++) {
+			List<int[]> batch = batchOf(6, 4, step);
+			assertEquals(Double.doubleToLongBits(first.trainStep(batch)),
+					Double.doubleToLongBits(second.trainStep(batch)));
+		}
+		for (int i = 0; i < first.parameters().size(); i++) {
+			assertEquals(first.parameters().get(i).w, second.parameters().get(i).w);
+		}
+	}
+
+	@Test
+	public void workerBuffersFollowVocabularyGrowth() {
+		TransformerModel serial = threaded(1, "a", "b");
+		TransformerModel parallel = threaded(2, "a", "b");
+		serial.trainStep(batchOf(4, 2, 1));
+		parallel.trainStep(batchOf(4, 2, 1));
+
+		serial.addTokens(Arrays.asList("c", "d", "e"));
+		parallel.addTokens(Arrays.asList("c", "d", "e"));
+		double s = serial.trainStep(batchOf(4, 5, 2));
+		double p = parallel.trainStep(batchOf(4, 5, 2));
+
+		assertEquals(p, s, 1e-9);
+	}
+
+	@Test
+	public void moreThreadsThanSequencesIsFine() {
+		TransformerModel model = threaded(16, "a", "b", "c");
+		List<int[]> batch = new ArrayList<>();
+		batch.add(new int[] { 0, 1, 2 });
+		batch.add(new int[] { 2 });   // no prediction: skipped, not a worker
+
+		assertTrue(model.trainStep(batch) > 0.0);
+	}
+
+	@Test(expectedExceptions = IllegalArgumentException.class)
+	public void negativeThreadsAreRejected() {
+		new TransformerConfig(8, 2, 1, 4, 1e-2, 1, 10, 0, 1L, -1);
+	}
 }

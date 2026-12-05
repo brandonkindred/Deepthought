@@ -31,9 +31,10 @@ public class TransformerConfiguration {
 			@Value("${deepthought.transformer.batch-size:8}") int batch_size,
 			@Value("${deepthought.transformer.max-vocab:50000}") int max_vocab,
 			@Value("${deepthought.transformer.replay-capacity:1024}") int replay_capacity,
-			@Value("${deepthought.transformer.seed:1234}") long seed) {
+			@Value("${deepthought.transformer.seed:1234}") long seed,
+			@Value("${deepthought.transformer.threads:0}") int threads) {
 		return new TransformerConfig(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab,
-				replay_capacity, seed);
+				replay_capacity, seed, threads);
 	}
 
 	@Bean

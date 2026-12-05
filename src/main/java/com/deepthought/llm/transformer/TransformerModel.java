@@ -9,6 +9,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A small GPT-style decoder-only transformer written in plain Java: no GPU, no native code,
@@ -25,7 +31,8 @@ import java.util.Random;
  * <h3>Threading</h3>
  * Not thread-safe. {@link TransformerEngine} guards it with a read/write lock: training and
  *  vocabulary growth take the write lock, inference the read lock. Inference allocates its own
- *  activations and never writes to the model, so concurrent readers are safe.
+ *  activations and never writes to the model, so concurrent readers are safe. Inside one
+ *  {@link #trainStep}, the batch is spread over worker threads (see there).
  *
  * The forward and backward passes follow the layout of llm.c: weight matrices are stored
  *  row-major as {@code [out][in]}, activations as {@code [position][channel]}.
@@ -61,6 +68,7 @@ public final class TransformerModel {
 	private final Param[] ln1w, ln1b, qkvw, qkvb, attprojw, attprojb, ln2w, ln2b, fcw, fcb, fcprojw, fcprojb;
 	private final Param lnfw, lnfb;
 	private final List<Param> params = new ArrayList<>();
+	private double[][][] worker_grads = new double[0][][];
 
 	public TransformerModel(TransformerConfig config) {
 		this.config = config;
@@ -101,6 +109,7 @@ public final class TransformerModel {
 	}
 
 	private Param add(Param p) {
+		p.index = params.size();
 		params.add(p);
 		return p;
 	}
@@ -234,33 +243,144 @@ public final class TransformerModel {
 	 * One optimizer step on a batch of sequences. Each sequence of length {@code m} yields
 	 *  {@code min(m-1, block_size)} next-token predictions. Returns the mean loss before the
 	 *  step.
+	 *
+	 * <h3>Parallelism</h3>
+	 * The batch is split into contiguous slices, one per worker (up to {@code threads}). Each
+	 *  worker runs forward and backward for its slice into its own gradient buffers; the model's
+	 *  weights are only read. The buffers are then summed into the main gradients in worker
+	 *  order. Assignment, accumulation and reduction order are all fixed, so a step is
+	 *  deterministic for a given thread count. Different thread counts can differ in the last
+	 *  bits, because floating-point addition is not associative.
 	 */
 	public double trainStep(List<int[]> batch) {
+		List<int[]> items = new ArrayList<>(batch.size());
 		int total = 0;
 		for (int[] seq : batch) {
-			total += Math.max(0, Math.min(seq.length - 1, T));
+			int n = Math.min(seq.length - 1, T);
+			if (n >= 1) {
+				items.add(seq);
+				total += n;
+			}
 		}
 		if (total == 0) {
 			throw new IllegalArgumentException("batch has no next-token predictions");
 		}
-		for (Param p : params) {
-			java.util.Arrays.fill(p.g, 0.0);
+		int workers = Math.min(threads(), items.size());
+		double[][][] buffers = gradientBuffers(workers);
+		double[] losses = new double[workers];
+		double scale = 1.0 / total;
+		if (workers == 1) {
+			losses[0] = runSlice(items, 0, items.size(), scale, buffers[0]);
+		} else {
+			List<Callable<Double>> tasks = new ArrayList<>(workers);
+			for (int w = 0; w < workers; w++) {
+				final int from = w * items.size() / workers;
+				final int to = (w + 1) * items.size() / workers;
+				final double[][] gs = buffers[w];
+				tasks.add(() -> runSlice(items, from, to, scale, gs));
+			}
+			List<Future<Double>> results;
+			try {
+				results = TrainingPool.get().invokeAll(tasks);
+				for (int w = 0; w < workers; w++) {
+					losses[w] = results.get(w).get();
+				}
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new IllegalStateException("transformer training was interrupted", e);
+			} catch (ExecutionException e) {
+				Throwable cause = e.getCause();
+				if (cause instanceof RuntimeException) {
+					throw (RuntimeException) cause;
+				}
+				if (cause instanceof Error) {
+					throw (Error) cause;
+				}
+				throw new IllegalStateException(cause);
+			}
+			for (int w = 1; w < workers; w++) {
+				for (int i = 0; i < params.size(); i++) {
+					double[] into = params.get(i).g;
+					double[] from = buffers[w][i];
+					for (int j = 0; j < into.length; j++) {
+						into[j] += from[j];
+					}
+				}
+			}
 		}
 		double loss = 0.0;
-		for (int[] seq : batch) {
-			int n = Math.min(seq.length - 1, T);
-			if (n < 1) {
-				continue;
-			}
-			Activations a = new Activations(n);
-			forward(seq, n, a, false);
-			loss += crossEntropy(seq, n, a) * n;
-			backward(seq, n, a, 1.0 / total);
+		for (double l : losses) {
+			loss += l;
 		}
 		clipGradients();
 		adam();
 		trained_steps++;
-		return loss / total;
+		return loss * scale;
+	}
+
+	/** Forward and backward over {@code items[from, to)} into {@code gs}; returns the summed loss. */
+	private double runSlice(List<int[]> items, int from, int to, double scale, double[][] gs) {
+		for (double[] g : gs) {
+			java.util.Arrays.fill(g, 0.0);
+		}
+		double loss = 0.0;
+		for (int i = from; i < to; i++) {
+			int[] seq = items.get(i);
+			int n = Math.min(seq.length - 1, T);
+			Activations a = new Activations(n);
+			forward(seq, n, a, false);
+			loss += crossEntropy(seq, n, a) * n;
+			backward(seq, n, a, scale, gs);
+		}
+		return loss;
+	}
+
+	/** Worker threads a step may use: {@code threads}, or every core when it is 0. */
+	int threads() {
+		int configured = config.getThreads();
+		return configured > 0 ? configured : Runtime.getRuntime().availableProcessors();
+	}
+
+	/**
+	 * Gradient buffers for {@code workers} workers. Worker 0 writes straight into the
+	 *  parameters' own gradients; the others get private buffers, kept between steps and
+	 *  reallocated when the vocabulary has grown.
+	 */
+	private double[][][] gradientBuffers(int workers) {
+		double[][][] buffers = new double[workers][][];
+		buffers[0] = mainGradients();
+		if (worker_grads.length < workers - 1) {
+			worker_grads = java.util.Arrays.copyOf(worker_grads, workers - 1);
+		}
+		for (int w = 1; w < workers; w++) {
+			double[][] gs = worker_grads[w - 1];
+			if (gs == null || !sameShape(gs)) {
+				gs = new double[params.size()][];
+				for (int i = 0; i < params.size(); i++) {
+					gs[i] = new double[params.get(i).w.length];
+				}
+				worker_grads[w - 1] = gs;
+			}
+			buffers[w] = gs;
+		}
+		return buffers;
+	}
+
+	private boolean sameShape(double[][] gs) {
+		for (int i = 0; i < params.size(); i++) {
+			if (gs[i].length != params.get(i).w.length) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private double[][] mainGradients() {
+		double[][] gs = new double[params.size()][];
+		for (int i = 0; i < params.size(); i++) {
+			gs[i] = params.get(i).g;
+		}
+		return gs;
 	}
 
 	/** Accumulates gradients of the mean loss over {@code sequence}; for gradient checks. */
@@ -269,7 +389,7 @@ public final class TransformerModel {
 		Activations a = new Activations(n);
 		forward(sequence, n, a, false);
 		double loss = crossEntropy(sequence, n, a);
-		backward(sequence, n, a, 1.0 / n);
+		backward(sequence, n, a, 1.0 / n, mainGradients());
 		return loss;
 	}
 
@@ -406,8 +526,12 @@ public final class TransformerModel {
 		return loss / n;
 	}
 
-	/** Adds {@code scale * d(loss summed over the n positions)/d(param)} to every gradient. */
-	private void backward(int[] tokens, int n, Activations a, double scale) {
+	/**
+	 * Adds {@code scale * d(loss summed over the n positions)/d(param)} to {@code gs}, which
+	 *  holds one gradient array per parameter, indexed by {@link Param#index}. Reads weights only,
+	 *  so workers with their own {@code gs} can run it concurrently.
+	 */
+	private void backward(int[] tokens, int n, Activations a, double scale, double[][] gs) {
 		double[] dlogits = new double[n * V];
 		for (int t = 0; t < n; t++) {
 			int target = tokens[t + 1];
@@ -417,38 +541,38 @@ public final class TransformerModel {
 			}
 		}
 		double[] dlnf = new double[n * C];
-		matmulBackward(dlnf, wte.g, bout.g, dlogits, a.lnf, wte.w, n, C, V);
+		matmulBackward(dlnf, gs[wte.index], gs[bout.index], dlogits, a.lnf, wte.w, n, C, V);
 		double[] dresidual = new double[n * C];
 		double[] last = L > 0 ? a.res3[L - 1] : a.encoded;
-		layernormBackward(dresidual, lnfw.g, lnfb.g, dlnf, last, lnfw.w, a.lnfmean, a.lnfrstd, n);
+		layernormBackward(dresidual, gs[lnfw.index], gs[lnfb.index], dlnf, last, lnfw.w, a.lnfmean, a.lnfrstd, n);
 
 		for (int l = L - 1; l >= 0; l--) {
 			double[] residual = l == 0 ? a.encoded : a.res3[l - 1];
 			// res3 = res2 + fcproj
 			double[] dres2 = dresidual.clone();
 			double[] dfchg = new double[n * F];
-			matmulBackward(dfchg, fcprojw[l].g, fcprojb[l].g, dresidual, a.fchg[l], fcprojw[l].w, n, F, C);
+			matmulBackward(dfchg, gs[fcprojw[l].index], gs[fcprojb[l].index], dresidual, a.fchg[l], fcprojw[l].w, n, F, C);
 			double[] dfch = new double[n * F];
 			geluBackward(dfch, a.fch[l], dfchg);
 			double[] dln2 = new double[n * C];
-			matmulBackward(dln2, fcw[l].g, fcb[l].g, dfch, a.ln2[l], fcw[l].w, n, C, F);
-			layernormBackward(dres2, ln2w[l].g, ln2b[l].g, dln2, a.res2[l], ln2w[l].w, a.ln2mean[l], a.ln2rstd[l], n);
+			matmulBackward(dln2, gs[fcw[l].index], gs[fcb[l].index], dfch, a.ln2[l], fcw[l].w, n, C, F);
+			layernormBackward(dres2, gs[ln2w[l].index], gs[ln2b[l].index], dln2, a.res2[l], ln2w[l].w, a.ln2mean[l], a.ln2rstd[l], n);
 			// res2 = residual + attproj
 			double[] dinput = dres2.clone();
 			double[] datty = new double[n * C];
-			matmulBackward(datty, attprojw[l].g, attprojb[l].g, dres2, a.atty[l], attprojw[l].w, n, C, C);
+			matmulBackward(datty, gs[attprojw[l].index], gs[attprojb[l].index], dres2, a.atty[l], attprojw[l].w, n, C, C);
 			double[] dqkv = new double[n * 3 * C];
 			attentionBackward(dqkv, datty, a.qkv[l], a.att[l], n);
 			double[] dln1 = new double[n * C];
-			matmulBackward(dln1, qkvw[l].g, qkvb[l].g, dqkv, a.ln1[l], qkvw[l].w, n, C, 3 * C);
-			layernormBackward(dinput, ln1w[l].g, ln1b[l].g, dln1, residual, ln1w[l].w, a.ln1mean[l], a.ln1rstd[l], n);
+			matmulBackward(dln1, gs[qkvw[l].index], gs[qkvb[l].index], dqkv, a.ln1[l], qkvw[l].w, n, C, 3 * C);
+			layernormBackward(dinput, gs[ln1w[l].index], gs[ln1b[l].index], dln1, residual, ln1w[l].w, a.ln1mean[l], a.ln1rstd[l], n);
 			dresidual = dinput;
 		}
 		for (int t = 0; t < n; t++) {
 			int tok = tokens[t];
 			for (int c = 0; c < C; c++) {
-				wte.g[tok * C + c] += dresidual[t * C + c];
-				wpe.g[t * C + c] += dresidual[t * C + c];
+				gs[wte.index][tok * C + c] += dresidual[t * C + c];
+				gs[wpe.index][t * C + c] += dresidual[t * C + c];
 			}
 		}
 	}
@@ -717,6 +841,7 @@ public final class TransformerModel {
 		final double std;
 		final double constant;
 		final boolean decay;
+		int index;
 		double[] w, g, m, v;
 
 		Param(String name, int rows, int cols, boolean growable, double std, double constant, boolean decay) {
@@ -755,6 +880,28 @@ public final class TransformerModel {
 			m = java.util.Arrays.copyOf(m, size);
 			v = java.util.Arrays.copyOf(v, size);
 			fill(old, size, random);
+		}
+	}
+
+	/**
+	 * One pool per JVM, sized to the cores, shared by every model; created on first use. Daemon
+	 *  threads, so it never keeps the JVM alive. A step never submits work from inside a worker,
+	 *  so a bounded pool can't deadlock.
+	 */
+	private static final class TrainingPool {
+		private static final ExecutorService POOL;
+
+		static {
+			AtomicInteger counter = new AtomicInteger();
+			POOL = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors(), runnable -> {
+				Thread thread = new Thread(runnable, "transformer-train-" + counter.incrementAndGet());
+				thread.setDaemon(true);
+				return thread;
+			});
+		}
+
+		static ExecutorService get() {
+			return POOL;
 		}
 	}
 }

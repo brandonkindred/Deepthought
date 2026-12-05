@@ -17,9 +17,20 @@ public final class TransformerConfig {
 	private final int max_vocab;
 	private final int replay_capacity;
 	private final long seed;
+	private final int threads;
 
+	/** Uses every core for training. */
 	public TransformerConfig(int d_model, int heads, int layers, int block_size, double learning_rate,
 			int batch_size, int max_vocab, int replay_capacity, long seed) {
+		this(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab, replay_capacity, seed, 0);
+	}
+
+	/**
+	 * @param threads training threads per step, at most one per batch sequence; 0 means one per
+	 *        core
+	 */
+	public TransformerConfig(int d_model, int heads, int layers, int block_size, double learning_rate,
+			int batch_size, int max_vocab, int replay_capacity, long seed, int threads) {
 		if (d_model < 1 || heads < 1 || d_model % heads != 0) {
 			throw new IllegalArgumentException("d_model must be a positive multiple of heads");
 		}
@@ -29,6 +40,10 @@ public final class TransformerConfig {
 		if (learning_rate <= 0.0 || batch_size < 1 || max_vocab < 1 || replay_capacity < 0) {
 			throw new IllegalArgumentException("learning_rate, batch_size and max_vocab must be positive");
 		}
+		if (threads < 0) {
+			throw new IllegalArgumentException("threads cannot be negative (0 means one per core)");
+		}
+		this.threads = threads;
 		this.d_model = d_model;
 		this.heads = heads;
 		this.layers = layers;
@@ -48,7 +63,7 @@ public final class TransformerConfig {
 	/** Same hyperparameters with another shape; used when a checkpoint dictates the shape. */
 	TransformerConfig withShape(int d_model, int heads, int layers, int block_size) {
 		return new TransformerConfig(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab,
-				replay_capacity, seed);
+				replay_capacity, seed, threads);
 	}
 
 	public int getDModel() { return d_model; }
@@ -60,4 +75,5 @@ public final class TransformerConfig {
 	public int getMaxVocab() { return max_vocab; }
 	public int getReplayCapacity() { return replay_capacity; }
 	public long getSeed() { return seed; }
+	public int getThreads() { return threads; }
 }
