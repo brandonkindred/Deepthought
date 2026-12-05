@@ -19,6 +19,7 @@ public final class TransformerConfig {
 	private final long seed;
 	private final int threads;
 	private final int cache_slide;
+	private final int sampled_softmax;
 
 	/** Uses every core for training. */
 	public TransformerConfig(int d_model, int heads, int layers, int block_size, double learning_rate,
@@ -33,15 +34,27 @@ public final class TransformerConfig {
 				threads, 0);
 	}
 
+	/** Full softmax in training. */
+	public TransformerConfig(int d_model, int heads, int layers, int block_size, double learning_rate,
+			int batch_size, int max_vocab, int replay_capacity, long seed, int threads, int cache_slide) {
+		this(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab, replay_capacity, seed,
+				threads, cache_slide, 0);
+	}
+
 	/**
-	 * @param threads training threads per step, at most one per batch sequence; 0 means one per
-	 *        core
+	 * @param threads compute threads: training uses at most one per batch sequence, decoding
+	 *        splits a large output layer among them; 0 means one per core, 1 keeps decoding on
+	 *        the calling thread
 	 * @param cache_slide positions the KV cache gives up each time it fills during generation;
 	 *        1 reproduces uncached output exactly, larger is faster with a slightly shorter
 	 *        context; 0 means {@code block_size / 4}
+	 * @param sampled_softmax randomly drawn words each training step scores in addition to the
+	 *        batch's targets, instead of the whole vocabulary; 0 trains with the full softmax.
+	 *        Generation always uses the full softmax.
 	 */
 	public TransformerConfig(int d_model, int heads, int layers, int block_size, double learning_rate,
-			int batch_size, int max_vocab, int replay_capacity, long seed, int threads, int cache_slide) {
+			int batch_size, int max_vocab, int replay_capacity, long seed, int threads, int cache_slide,
+			int sampled_softmax) {
 		if (d_model < 1 || heads < 1 || d_model % heads != 0) {
 			throw new IllegalArgumentException("d_model must be a positive multiple of heads");
 		}
@@ -57,8 +70,12 @@ public final class TransformerConfig {
 		if (cache_slide < 0 || cache_slide > block_size) {
 			throw new IllegalArgumentException("cache_slide must be between 0 and block_size");
 		}
+		if (sampled_softmax < 0) {
+			throw new IllegalArgumentException("sampled_softmax cannot be negative (0 means full softmax)");
+		}
 		this.threads = threads;
 		this.cache_slide = cache_slide;
+		this.sampled_softmax = sampled_softmax;
 		this.d_model = d_model;
 		this.heads = heads;
 		this.layers = layers;
@@ -70,15 +87,19 @@ public final class TransformerConfig {
 		this.seed = seed;
 	}
 
-	/** 64-wide, 4 heads, 2 layers, 32-token context: trains on a laptop CPU in seconds. */
+	/**
+	 * 64-wide, 4 heads, 2 layers, 32-token context: trains on a laptop CPU in seconds. Training
+	 *  samples 1024 negatives per step once the vocabulary is large enough for that to pay off.
+	 */
 	public static TransformerConfig defaults() {
-		return new TransformerConfig(64, 4, 2, 32, 3e-3, 8, 50_000, 1024, 1234L);
+		return new TransformerConfig(64, 4, 2, 32, 3e-3, 8, 50_000, 1024, 1234L, 0, 0, 1024);
 	}
 
 	/** Same hyperparameters with another shape; used when a checkpoint dictates the shape. */
 	TransformerConfig withShape(int d_model, int heads, int layers, int block_size) {
 		return new TransformerConfig(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab,
-				replay_capacity, seed, threads, cache_slide == 0 || cache_slide <= block_size ? cache_slide : 0);
+				replay_capacity, seed, threads, cache_slide == 0 || cache_slide <= block_size ? cache_slide : 0,
+				sampled_softmax);
 	}
 
 	public int getDModel() { return d_model; }
@@ -92,6 +113,13 @@ public final class TransformerConfig {
 	public long getSeed() { return seed; }
 	public int getThreads() { return threads; }
 	public int getCacheSlide() { return cache_slide; }
+	public int getSampledSoftmax() { return sampled_softmax; }
+
+	/** Same settings, with {@code sampled_softmax} negatives per training step. */
+	public TransformerConfig withSampledSoftmax(int negatives) {
+		return new TransformerConfig(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab,
+				replay_capacity, seed, threads, cache_slide, negatives);
+	}
 
 	/** The slide actually used: {@code cache_slide}, or {@code block_size / 4} (at least 1) when 0. */
 	public int effectiveCacheSlide() {

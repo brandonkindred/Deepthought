@@ -45,6 +45,20 @@ public final class TransformerModel {
 	 *  bytes {@code writeUTF} allows. 1: tokens were {@code writeUTF}; still readable.
 	 */
 	static final int FORMAT_VERSION = 2;
+
+	/**
+	 * Words per softmax chunk. The output layer reduces each chunk separately and then combines
+	 *  the chunks in order, whether one thread does them all or several share them, so the
+	 *  probabilities come out bit-identical either way.
+	 */
+	static final int SOFTMAX_CHUNK = 1024;
+
+	/**
+	 * Output layers under this many multiply-adds (about 0.6 ms) run on the calling thread
+	 *  alone: below it, waking pool threads costs about what they save. With 64-wide
+	 *  embeddings, decoding goes parallel from 16384 words.
+	 */
+	static final long PARALLEL_OUTPUT_WORK = 1L << 20;
 	private static final double LN_EPS = 1e-5;
 	private static final double INIT_STD = 0.02;
 	private static final double BETA1 = 0.9;
@@ -389,7 +403,7 @@ public final class TransformerModel {
 		}
 		layernormForward(ln, mean, rstd, x, lnfw.w, lnfb.w, 1);
 		double[] probs = new double[V];
-		outputDistribution(ln, 0, probs, 0);
+		outputLayer(ln, 0, 1, probs);
 		cache.length = n;
 		cache.attention = last_attention;
 		return probs;
@@ -434,38 +448,31 @@ public final class TransformerModel {
 		if (total == 0) {
 			throw new IllegalArgumentException("batch has no next-token predictions");
 		}
+		final int[] candidates = sampleCandidates(items);
 		int workers = Math.min(threads(), items.size());
 		double[][][] buffers = gradientBuffers(workers);
 		double[] losses = new double[workers];
 		double scale = 1.0 / total;
 		if (workers == 1) {
-			losses[0] = runSlice(items, 0, items.size(), scale, buffers[0]);
+			losses[0] = runSlice(items, 0, items.size(), scale, buffers[0], candidates);
 		} else {
 			List<Callable<Double>> tasks = new ArrayList<>(workers);
 			for (int w = 0; w < workers; w++) {
 				final int from = w * items.size() / workers;
 				final int to = (w + 1) * items.size() / workers;
 				final double[][] gs = buffers[w];
-				tasks.add(() -> runSlice(items, from, to, scale, gs));
+				tasks.add(() -> runSlice(items, from, to, scale, gs, candidates));
 			}
 			List<Future<Double>> results;
 			try {
-				results = TrainingPool.get().invokeAll(tasks);
-				for (int w = 0; w < workers; w++) {
-					losses[w] = results.get(w).get();
-				}
+				results = ComputePool.get().invokeAll(tasks);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 				throw new IllegalStateException("transformer training was interrupted", e);
-			} catch (ExecutionException e) {
-				Throwable cause = e.getCause();
-				if (cause instanceof RuntimeException) {
-					throw (RuntimeException) cause;
-				}
-				if (cause instanceof Error) {
-					throw (Error) cause;
-				}
-				throw new IllegalStateException(cause);
+			}
+			List<Double> slice_losses = await(results);
+			for (int w = 0; w < workers; w++) {
+				losses[w] = slice_losses.get(w);
 			}
 			for (int w = 1; w < workers; w++) {
 				for (int i = 0; i < params.size(); i++) {
@@ -488,7 +495,8 @@ public final class TransformerModel {
 	}
 
 	/** Forward and backward over {@code items[from, to)} into {@code gs}; returns the summed loss. */
-	private double runSlice(List<int[]> items, int from, int to, double scale, double[][] gs) {
+	private double runSlice(List<int[]> items, int from, int to, double scale, double[][] gs, int[] candidates) {
+		int width = candidates == null ? V : candidates.length;
 		for (double[] g : gs) {
 			java.util.Arrays.fill(g, 0.0);
 		}
@@ -496,10 +504,10 @@ public final class TransformerModel {
 		for (int i = from; i < to; i++) {
 			int[] seq = items.get(i);
 			int n = Math.min(seq.length - 1, T);
-			Activations a = new Activations(n);
-			forward(seq, n, a, false);
-			loss += crossEntropy(seq, n, a) * n;
-			backward(seq, n, a, scale, gs);
+			Activations a = new Activations(n, n, width);
+			forward(seq, n, a, false, candidates);
+			loss += crossEntropy(seq, n, a, candidates) * n;
+			backward(seq, n, a, scale, gs, candidates);
 		}
 		return loss;
 	}
@@ -550,6 +558,94 @@ public final class TransformerModel {
 			gs[i] = params.get(i).g;
 		}
 		return gs;
+	}
+
+	/**
+	 * Words the softmax of one training step is taken over, ascending: every target in the
+	 *  batch plus {@code sampled_softmax} others drawn uniformly. {@code null} means the full
+	 *  vocabulary, which is used whenever sampling is off or the candidates would already cover
+	 *  half the vocabulary, since then the full softmax is about as cheap and exact.
+	 *
+	 * With a uniform proposal, the usual log-Q correction is the same for every sampled word and
+	 *  cancels in the softmax. Batch targets enter the set unconditionally, as in-batch
+	 *  negatives for each other's positions. Frequent words are therefore almost always present,
+	 *  which a uniform proposal alone would rarely draw.
+	 */
+	int[] sampleCandidates(List<int[]> items) {
+		int negatives = config.getSampledSoftmax();
+		if (negatives <= 0) {
+			return null;
+		}
+		boolean[] chosen = new boolean[V];
+		int count = 0;
+		for (int[] seq : items) {
+			int n = Math.min(seq.length - 1, T);
+			for (int t = 1; t <= n; t++) {
+				if (!chosen[seq[t]]) {
+					chosen[seq[t]] = true;
+					count++;
+				}
+			}
+		}
+		if (2 * (count + negatives) >= V) {
+			return null;
+		}
+		for (int added = 0; added < negatives; ) {
+			int v = random.nextInt(V);
+			if (!chosen[v]) {
+				chosen[v] = true;
+				added++;
+			}
+		}
+		int[] candidates = new int[count + negatives];
+		int k = 0;
+		for (int v = 0; v < V; v++) {
+			if (chosen[v]) {
+				candidates[k++] = v;
+			}
+		}
+		return candidates;
+	}
+
+	/** Whether a training step at the current vocabulary size may use a sampled softmax. */
+	public boolean mayUseSampledSoftmax() {
+		int negatives = config.getSampledSoftmax();
+		return negatives > 0 && 2 * negatives < V;
+	}
+
+	/**
+	 * Mean exact cross-entropy (full softmax) over a batch, without training: what a
+	 *  sampled-softmax step's own loss can't report.
+	 */
+	public double exactLoss(List<int[]> batch) {
+		double loss = 0.0;
+		int total = 0;
+		for (int[] seq : batch) {
+			int n = Math.min(seq.length - 1, T);
+			if (n >= 1) {
+				loss += loss(seq) * n;
+				total += n;
+			}
+		}
+		return loss / total;
+	}
+
+	/** Sampled-softmax loss of {@code sequence} over {@code candidates}; for gradient checks. */
+	double loss(int[] sequence, int[] candidates) {
+		int n = Math.min(sequence.length - 1, T);
+		Activations a = new Activations(n, n, candidates.length);
+		forward(sequence, n, a, false, candidates);
+		return crossEntropy(sequence, n, a, candidates);
+	}
+
+	/** Gradients of {@link #loss(int[], int[])}; for gradient checks. */
+	double accumulateGradients(int[] sequence, int[] candidates) {
+		int n = Math.min(sequence.length - 1, T);
+		Activations a = new Activations(n, n, candidates.length);
+		forward(sequence, n, a, false, candidates);
+		double loss = crossEntropy(sequence, n, a, candidates);
+		backward(sequence, n, a, 1.0 / n, mainGradients(), candidates);
+		return loss;
 	}
 
 	/** Accumulates gradients of the mean loss over {@code sequence}; for gradient checks. */
@@ -611,11 +707,19 @@ public final class TransformerModel {
 		final double[] lnf, lnfmean, lnfrstd, probs;
 
 		Activations(int n) {
-			this(n, n);
+			this(n, n, V);
 		}
 
-		/** {@code outputs}: positions whose distribution is kept (1 for inference). */
 		Activations(int n, int outputs) {
+			this(n, outputs, V);
+		}
+
+		/**
+		 * {@code outputs}: positions whose distribution is kept (1 for inference).
+		 *  {@code width}: words scored per position ({@code V}, or the candidate count when the
+		 *  softmax is sampled).
+		 */
+		Activations(int n, int outputs, int width) {
 			this.n = n;
 			encoded = new double[n * C];
 			ln1 = new double[L][n * C]; ln1mean = new double[L][n]; ln1rstd = new double[L][n];
@@ -624,7 +728,7 @@ public final class TransformerModel {
 			ln2 = new double[L][n * C]; ln2mean = new double[L][n]; ln2rstd = new double[L][n];
 			fch = new double[L][n * F]; fchg = new double[L][n * F]; res3 = new double[L][n * C];
 			lnf = new double[n * C]; lnfmean = new double[n]; lnfrstd = new double[n];
-			probs = new double[outputs * V];
+			probs = new double[outputs * width];
 		}
 	}
 
@@ -634,6 +738,11 @@ public final class TransformerModel {
 	 *  {@code a.probs}.
 	 */
 	private void forward(int[] tokens, int n, Activations a, boolean last_only) {
+		forward(tokens, n, a, last_only, null);
+	}
+
+	/** @param candidates words to score, ascending; {@code null} scores the whole vocabulary */
+	private void forward(int[] tokens, int n, Activations a, boolean last_only, int[] candidates) {
 		for (int t = 0; t < n; t++) {
 			int tok = tokens[t];
 			for (int c = 0; c < C; c++) {
@@ -661,42 +770,209 @@ public final class TransformerModel {
 			residual = a.res3[l];
 		}
 		layernormForward(a.lnf, a.lnfmean, a.lnfrstd, residual, lnfw.w, lnfb.w, n);
-		int first = last_only ? n - 1 : 0;
-		for (int t = first; t < n; t++) {
-			outputDistribution(a.lnf, t * C, a.probs, (t - first) * V);
+		outputLayer(a.lnf, last_only ? n - 1 : 0, n, a.probs, candidates);
+	}
+
+	/**
+	 * Softmax over the vocabulary of {@code bout + wte · h} for each position {@code t} in
+	 *  {@code [first, n)} of {@code hidden} ({@code n × C}). Output is word-major:
+	 *  {@code probs[v * m + (t - first)]} with {@code m = n - first}.
+	 *
+	 * <h3>Why word-major</h3>
+	 * This layer is the model's hot spot once the vocabulary is large: {@code V × C} per
+	 *  position, against roughly {@code 24·C²} for the rest of the network. Looping words outside
+	 *  and positions inside reads each embedding row once per sequence rather than once per
+	 *  position. At 10k words the matrix is 5 MB, so position-major reads streamed it from memory
+	 *  {@code n} times. The softmax passes run word-major too, so every pass is sequential.
+	 */
+	private void outputLayer(double[] hidden, int first, int n, double[] probs) {
+		outputLayer(hidden, first, n, probs, null);
+	}
+
+	/**
+	 * @param candidates when not {@code null}, only these words (ascending) are scored and the
+	 *        softmax is taken over them: {@code probs[j * m + ...]} belongs to
+	 *        {@code candidates[j]}
+	 */
+	private void outputLayer(double[] hidden, int first, int n, double[] probs, int[] candidates) {
+		int m = n - first;
+		int width = candidates == null ? V : candidates.length;
+		int chunks = (width + SOFTMAX_CHUNK - 1) / SOFTMAX_CHUNK;
+		double[] chunk_max = new double[chunks * m];
+		double[] chunk_sum = new double[chunks * m];
+		int workers = softmaxWorkers((long) width * m * C, chunks);
+		forEachChunk(chunks, workers, c -> scoreChunk(hidden, first, m, probs, candidates, width, c, chunk_max, chunk_sum));
+		// Each chunk exponentiated against its own max; rescale to the global max. Chunks are
+		//  combined in order, so the result doesn't depend on the worker count.
+		double[] max = new double[m];
+		java.util.Arrays.fill(max, Double.NEGATIVE_INFINITY);
+		for (int c = 0; c < chunks; c++) {
+			for (int j = 0; j < m; j++) {
+				if (chunk_max[c * m + j] > max[j]) {
+					max[j] = chunk_max[c * m + j];
+				}
+			}
+		}
+		double[] sum = new double[m];
+		for (int c = 0; c < chunks; c++) {
+			for (int j = 0; j < m; j++) {
+				int at = c * m + j;
+				chunk_max[at] = Math.exp(chunk_max[at] - max[j]);  // now the chunk's rescale factor
+				sum[j] += chunk_sum[at] * chunk_max[at];
+			}
+		}
+		for (int c = 0; c < chunks; c++) {
+			for (int j = 0; j < m; j++) {
+				chunk_max[c * m + j] /= sum[j];
+			}
+			int end = Math.min(width, (c + 1) * SOFTMAX_CHUNK);
+			for (int k = c * SOFTMAX_CHUNK; k < end; k++) {
+				int out = k * m;
+				for (int j = 0; j < m; j++) {
+					probs[out + j] *= chunk_max[c * m + j];
+				}
+			}
 		}
 	}
 
-	/** Softmax over the vocabulary of {@code bout + wte · h}, h = {@code hidden[from, from+C)}. */
-	private void outputDistribution(double[] hidden, int from, double[] probs, int out) {
-		double max = Double.NEGATIVE_INFINITY;
-		for (int v = 0; v < V; v++) {
-			double logit = bout.w[v];
-			for (int c = 0; c < C; c++) {
-				logit += hidden[from + c] * wte.w[v * C + c];
+	/**
+	 * Logits of the words in chunk {@code c}, then {@code exp(logit - chunk max)} in place while
+	 *  the chunk is still in cache, with each position's max and sum over the chunk. One pass
+	 *  per chunk means one hand-off to the pool per output layer.
+	 */
+	private void scoreChunk(double[] hidden, int first, int m, double[] probs, int[] candidates, int width, int c,
+			double[] chunk_max, double[] chunk_sum) {
+		double[] w = wte.w;
+		double[] b = bout.w;
+		int base = c * m;
+		java.util.Arrays.fill(chunk_max, base, base + m, Double.NEGATIVE_INFINITY);
+		int start = c * SOFTMAX_CHUNK;
+		int end = Math.min(width, start + SOFTMAX_CHUNK);
+		for (int k = start; k < end; k++) {
+			int v = candidates == null ? k : candidates[k];
+			int row = v * C;
+			int out = k * m;
+			for (int j = 0; j < m; j++) {
+				double logit = b[v] + dot(hidden, (first + j) * C, w, row, C);
+				probs[out + j] = logit;
+				if (logit > chunk_max[base + j]) {
+					chunk_max[base + j] = logit;
+				}
 			}
-			probs[out + v] = logit;
-			if (logit > max) {
-				max = logit;
+		}
+		for (int k = start; k < end; k++) {
+			int out = k * m;
+			for (int j = 0; j < m; j++) {
+				double e = Math.exp(probs[out + j] - chunk_max[base + j]);
+				probs[out + j] = e;
+				chunk_sum[base + j] += e;
 			}
 		}
-		double sum = 0.0;
-		for (int v = 0; v < V; v++) {
-			double e = Math.exp(probs[out + v] - max);
-			probs[out + v] = e;
-			sum += e;
+	}
+
+	/**
+	 * Workers for an output layer of {@code work} multiply-adds. One below the threshold, where
+	 *  handing off costs more than it saves, and on a pool thread: training already runs one
+	 *  sequence per worker, and a worker waiting on the pool it belongs to could deadlock it.
+	 *  So in practice this parallelizes decoding, plus training on a single sequence.
+	 */
+	int softmaxWorkers(long work, int chunks) {
+		if (chunks < 2 || work < PARALLEL_OUTPUT_WORK || Thread.currentThread() instanceof ComputePool.Worker) {
+			return 1;
 		}
-		for (int v = 0; v < V; v++) {
-			probs[out + v] /= sum;
+		return Math.min(threads(), chunks);
+	}
+
+	/** Runs {@code body} on every chunk, split into {@code workers} contiguous ranges; the caller takes the first. */
+	private static void forEachChunk(int chunks, int workers, java.util.function.IntConsumer body) {
+		if (workers <= 1) {
+			for (int c = 0; c < chunks; c++) {
+				body.accept(c);
+			}
+			return;
 		}
+		List<Future<?>> rest = new ArrayList<>(workers - 1);
+		for (int w = 1; w < workers; w++) {
+			final int from = w * chunks / workers;
+			final int to = (w + 1) * chunks / workers;
+			rest.add(ComputePool.get().submit(() -> {
+				for (int c = from; c < to; c++) {
+					body.accept(c);
+				}
+			}));
+		}
+		for (int c = 0; c < chunks / workers; c++) {
+			body.accept(c);
+		}
+		await(rest);
+	}
+
+	/** Waits for every future, rethrowing the first failure unwrapped. */
+	private static <T> List<T> await(List<? extends Future<? extends T>> futures) {
+		List<T> results = new ArrayList<>(futures.size());
+		try {
+			for (Future<? extends T> future : futures) {
+				results.add(future.get());
+			}
+			return results;
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException("transformer computation was interrupted", e);
+		} catch (ExecutionException e) {
+			Throwable cause = e.getCause();
+			if (cause instanceof RuntimeException) {
+				throw (RuntimeException) cause;
+			}
+			if (cause instanceof Error) {
+				throw (Error) cause;
+			}
+			throw new IllegalStateException(cause);
+		}
+	}
+
+	/**
+	 * Dot product with four independent accumulators. HotSpot won't reorder a floating-point
+	 *  reduction on its own, so a single accumulator serializes on add latency; four keep the
+	 *  pipeline full.
+	 */
+	private static double dot(double[] a, int ao, double[] b, int bo, int len) {
+		double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+		int i = 0;
+		for (; i + 3 < len; i += 4) {
+			s0 += a[ao + i] * b[bo + i];
+			s1 += a[ao + i + 1] * b[bo + i + 1];
+			s2 += a[ao + i + 2] * b[bo + i + 2];
+			s3 += a[ao + i + 3] * b[bo + i + 3];
+		}
+		for (; i < len; i++) {
+			s0 += a[ao + i] * b[bo + i];
+		}
+		return (s0 + s1) + (s2 + s3);
 	}
 
 	private double crossEntropy(int[] sequence, int n, Activations a) {
+		return crossEntropy(sequence, n, a, null);
+	}
+
+	private double crossEntropy(int[] sequence, int n, Activations a, int[] candidates) {
 		double loss = 0.0;
 		for (int t = 0; t < n; t++) {
-			loss -= Math.log(Math.max(a.probs[t * V + sequence[t + 1]], 1e-300));
+			int column = column(sequence[t + 1], candidates);
+			loss -= Math.log(Math.max(a.probs[column * n + t], 1e-300));
 		}
 		return loss / n;
+	}
+
+	/** Column of word {@code v} in a candidate-major output. */
+	private static int column(int v, int[] candidates) {
+		if (candidates == null) {
+			return v;
+		}
+		int k = java.util.Arrays.binarySearch(candidates, v);
+		if (k < 0) {
+			throw new IllegalStateException("target " + v + " is not among the softmax candidates");
+		}
+		return k;
 	}
 
 	/**
@@ -705,16 +981,12 @@ public final class TransformerModel {
 	 *  so workers with their own {@code gs} can run it concurrently.
 	 */
 	private void backward(int[] tokens, int n, Activations a, double scale, double[][] gs) {
-		double[] dlogits = new double[n * V];
-		for (int t = 0; t < n; t++) {
-			int target = tokens[t + 1];
-			for (int v = 0; v < V; v++) {
-				double p = a.probs[t * V + v];
-				dlogits[t * V + v] = (p - (v == target ? 1.0 : 0.0)) * scale;
-			}
-		}
+		backward(tokens, n, a, scale, gs, null);
+	}
+
+	private void backward(int[] tokens, int n, Activations a, double scale, double[][] gs, int[] candidates) {
 		double[] dlnf = new double[n * C];
-		matmulBackward(dlnf, gs[wte.index], gs[bout.index], dlogits, a.lnf, wte.w, n, C, V);
+		outputLayerBackward(tokens, n, a, scale, dlnf, gs[wte.index], gs[bout.index], candidates);
 		double[] dresidual = new double[n * C];
 		double[] last = L > 0 ? a.res3[L - 1] : a.encoded;
 		layernormBackward(dresidual, gs[lnfw.index], gs[lnfb.index], dlnf, last, lnfw.w, a.lnfmean, a.lnfrstd, n);
@@ -747,6 +1019,38 @@ public final class TransformerModel {
 				gs[wte.index][tok * C + c] += dresidual[t * C + c];
 				gs[wpe.index][t * C + c] += dresidual[t * C + c];
 			}
+		}
+	}
+
+	/**
+	 * Backward pass of {@link #outputLayer} fused with the softmax/cross-entropy gradient
+	 *  {@code dlogit = (p - onehot) * scale}, which is computed on the fly instead of being
+	 *  stored as an {@code n × V} matrix. Word-major, like the forward pass: each embedding row
+	 *  and its gradient row are touched once per sequence and stay in L1 across positions, and
+	 *  {@code dlnf} ({@code n × C}) fits in L1 throughout. The inner loops are plain axpys,
+	 *  which the JIT vectorizes.
+	 */
+	private void outputLayerBackward(int[] tokens, int n, Activations a, double scale, double[] dlnf,
+			double[] dwte, double[] dbout, int[] candidates) {
+		double[] w = wte.w;
+		double[] lnf = a.lnf;
+		double[] probs = a.probs;
+		int width = candidates == null ? V : candidates.length;
+		for (int k = 0; k < width; k++) {
+			int v = candidates == null ? k : candidates[k];
+			int row = v * C;
+			int out = k * n;
+			double db = 0.0;
+			for (int t = 0; t < n; t++) {
+				double d = (probs[out + t] - (tokens[t + 1] == v ? 1.0 : 0.0)) * scale;
+				db += d;
+				int h = t * C;
+				for (int c = 0; c < C; c++) {
+					dlnf[h + c] += w[row + c] * d;
+					dwte[row + c] += lnf[h + c] * d;
+				}
+			}
+			dbout[v] += db;
 		}
 	}
 
@@ -1066,19 +1370,25 @@ public final class TransformerModel {
 
 	/**
 	 * One pool per JVM, sized to the cores, shared by every model; created on first use. Daemon
-	 *  threads, so it never keeps the JVM alive. A step never submits work from inside a worker,
-	 *  so a bounded pool can't deadlock.
+	 *  threads, so it never keeps the JVM alive. Training runs a step's sequences on it, and
+	 *  decoding the chunks of a large output layer (never both at once: training holds the
+	 *  engine's write lock, decoding its read lock). Nothing running on a {@link Worker}
+	 *  submits more work, so the bounded pool can't deadlock.
 	 */
-	private static final class TrainingPool {
+	private static final class ComputePool {
 		private static final ExecutorService POOL;
+
+		static final class Worker extends Thread {
+			Worker(Runnable runnable, String name) {
+				super(runnable, name);
+				setDaemon(true);
+			}
+		}
 
 		static {
 			AtomicInteger counter = new AtomicInteger();
-			POOL = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors(), runnable -> {
-				Thread thread = new Thread(runnable, "transformer-train-" + counter.incrementAndGet());
-				thread.setDaemon(true);
-				return thread;
-			});
+			POOL = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors(),
+					runnable -> new Worker(runnable, "transformer-compute-" + counter.incrementAndGet()));
 		}
 
 		static ExecutorService get() {

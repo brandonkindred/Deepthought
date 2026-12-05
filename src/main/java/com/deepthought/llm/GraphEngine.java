@@ -71,10 +71,10 @@ public class GraphEngine implements LanguageModelEngine {
 		}
 
 		@Override
-		public Map<String, Double> next() {
+		public Distribution next() {
 			List<String> window = context.subList(Math.max(0, context.size() - context_window), context.size());
 			loadMissingRows(window);
-			return nextTokenDistribution(window, rows);
+			return Distribution.of(nextTokenDistribution(window, rows));
 		}
 
 		@Override

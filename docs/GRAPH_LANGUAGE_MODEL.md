@@ -95,8 +95,9 @@ size. `include_candidates=true` returns the top 5 choices per step for inspectio
 | batch | 8 sequences | `deepthought.transformer.batch-size` |
 | vocabulary cap | 50,000 | `deepthought.transformer.max-vocab` |
 | replay buffer | 1,024 sequences | `deepthought.transformer.replay-capacity` |
-| training threads | one per core (`0`) | `deepthought.transformer.threads` |
+| compute threads | one per core (`0`) | `deepthought.transformer.threads` |
 | KV-cache slide | `block_size / 4` (`0`) | `deepthought.transformer.cache-slide` |
+| sampled-softmax negatives | 1,024 (`0` = full softmax) | `deepthought.transformer.sampled-softmax` |
 
 Pre-LayerNorm blocks (causal multi-head self-attention, then a 4x GELU MLP), learned
 positional embeddings, and an output layer tied to the token embeddings plus a bias. That
@@ -177,8 +178,8 @@ Milliseconds per generated token (default model, 200 tokens, 4-core cloud VM):
 | 2,000 | 2.16 | 1.96 | 0.32 | 6.7× |
 | 10,000 | 2.55 | 2.53 | 0.76 | 3.4× |
 
-At large vocabularies the output layer (vocab × d per token), which no cache can skip,
-dominates. Prompt tokens the transformer has never seen are dropped and listed in
+(Model forward pass only. At large vocabularies the output layer, vocab × d per token,
+dominates because no cache can skip it; see [Large vocabularies](#large-vocabularies).) Prompt tokens the transformer has never seen are dropped and listed in
 `unknown_tokens`. With `include_attention=true`, each step also reports the context tokens
 that the last layer's attention (averaged over heads) weighted most. That's the
 transformer's answer to the graph's "which edges voted".
@@ -205,7 +206,77 @@ Milliseconds per step for the default model (batch 8) on a 4-core cloud VM:
 
 Speedup grows with the vocabulary because the per-sequence output layer dominates more of
 each step. With a small vocabulary, thread hand-off and the serial optimizer step take a
-larger share. At 10k words the 256-step cap is about 27 s.
+larger share. These numbers use the full softmax; with the default sampled softmax a 10k-word
+step takes about 45 ms, so the 256-step cap is about 12 s.
+
+### Large vocabularies
+
+Everything else in the network costs about `24·d²` per position; the output layer costs
+`vocab · d`. At 64 wide they cross near 1,500 words, and at 10k words profiling put the
+output layer at about 90% of a training step. Four changes keep it in check.
+
+**Word-major kernel.** The output layer loops over words outside and positions inside,
+so each embedding row is read once per sequence rather than once per position (at 10k
+words the matrix is 5 MB and no longer fits in cache). The backward pass computes each
+logit's gradient on the fly and folds it straight into the hidden-state and embedding
+gradients, so the `vocab × positions` gradient matrix is never stored. Dot products use four
+accumulators to break the floating-point add chain.
+
+**Sampled softmax in training.** Each step scores only the batch's target words plus
+`sampled-softmax` (default 1,024) words drawn uniformly from the vocabulary, instead of all of
+them. With a uniform proposal the usual `log Q` correction is the same for every candidate and
+cancels out of the softmax. The gradient is a biased but consistent estimate of the full one.
+When the candidates would cover half the vocabulary or more, the step uses the full softmax,
+so small vocabularies train exactly as before. Generation always uses the full softmax, and
+when sampling is in play, the loss `/learn-llm` and `/train-llm` report for the first and last
+steps is the exact full-softmax loss, so the numbers stay comparable.
+
+Measured on a 4-core VM, training for the same wall-clock time (exact loss, lower is better):
+
+| vocabulary | full softmax: steps, loss | sampled (1,024): steps, loss |
+|---:|---:|---:|
+| 10,000 | 381, 4.58 | 1,189, 4.28 |
+| 30,000 | 133, 6.13 | 847, 4.99 |
+
+At an equal step count (10k words, 381 steps) sampling still came out ahead (4.50 vs 4.58),
+so the noisier gradient costs nothing here that more steps don't buy back. Set
+`sampled-softmax=0` to train with the exact gradient.
+`sampledSoftmaxGradientsMatchFiniteDifferences` checks the sampled gradient against finite
+differences of the sampled loss.
+
+**Parallel decoding.** A decoding step has one position, so the batch-level threads used in
+training don't apply. Instead, once the layer exceeds about a million multiply-adds (16k words
+at 64 wide), its words are split into fixed chunks of 1,024 and shared among the compute
+threads. Each chunk computes its logits, its max and `exp(logit − max)` in one pass while
+the chunk is still in cache, and the chunks are then rescaled to the global max and combined
+in order. Chunk boundaries don't depend on the thread count, so the probabilities are
+bit-identical with one thread or many (`parallelOutputLayerIsBitIdenticalToSerial`). Work on a
+pool thread (a training worker) never fans out again, so the bounded pool can't deadlock.
+`threads=1` keeps decoding on the request thread, which suits a server answering many chats
+at once.
+
+**Array-backed distributions.** `DecodingSession.next()` returns a `Distribution`, a
+probability array plus the engine's own token list, instead of a `Map<String, Double>`. At 10k
+words the old path cost more than the transformer: it boxed every probability, copied the map
+for the repetition penalty, and fully sorted the vocabulary for each of argmax, `top_k` and
+`include_candidates`. Now the penalty edits the array in place, argmax is one scan, and top-k
+selection uses a bounded heap in `O(vocab · log k)`. The ranking is unchanged (probability
+descending, ties to the smaller token), so seeded sampling picks the same tokens it used to
+(`seededSamplingMatchesTheFullSortReference`).
+
+End to end through `GraphLanguageModelService` (default model, 4-core VM; "after" is the middle of
+three runs, "before" a single run of the previous commit;
+chat is 200 tokens with repetition penalty 1.3, train is a 30-step `/train-llm` round):
+
+| vocabulary | train ms/step, before → after | chat ms/token greedy, before → after | sampled (`top_k` 40), before → after |
+|---:|---:|---:|---:|
+| 2,000 | 35 → 29 | 1.15 → 0.41 | 0.85 → 0.40 |
+| 10,000 | 88 → 46 | 3.07 → 1.24 | 3.94 → 0.89 |
+| 30,000 | 230 → 69 | 11.2 → 1.58 | 11.2 → 1.83 |
+| 50,000 (the `max-vocab` cap) | 496 → 107 | 24.7 → 2.59 | 21.9 → 2.23 |
+
+Decoding gains above 16k words come from the parallel layer; below that they come from the
+plumbing and the fused kernel. The VM is noisy, so read differences under about 20% as noise.
 
 ## Concurrency and transactions
 

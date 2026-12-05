@@ -205,6 +205,40 @@ public class TransformerModelTests {
 		}
 	}
 
+	/** A vocabulary big enough that decoding splits the output layer across workers. */
+	private static TransformerModel wideVocabulary(int threads) {
+		TransformerModel model = new TransformerModel(new TransformerConfig(32, 2, 1, 6, 1e-2, 4, 50_000, 16, 7L, threads));
+		List<String> words = new ArrayList<>();
+		for (int i = 0; i < 40_000; i++) {
+			words.add("w" + i);
+		}
+		model.addTokens(words);
+		return model;
+	}
+
+	@Test
+	public void parallelOutputLayerIsBitIdenticalToSerial() {
+		TransformerModel serial = wideVocabulary(1);
+		TransformerModel parallel = wideVocabulary(4);
+		long work = (long) parallel.vocabSize() * 32;
+		int chunks = (parallel.vocabSize() + TransformerModel.SOFTMAX_CHUNK - 1) / TransformerModel.SOFTMAX_CHUNK;
+		assertEquals(serial.softmaxWorkers(work, chunks), 1);
+		assertEquals(parallel.softmaxWorkers(work, chunks), 4, "decoding should use the pool at this size");
+		assertEquals(parallel.softmaxWorkers(work / 1000, chunks), 1, "small layers stay on the caller");
+
+		int[] context = { 3, 39_999, 17 };
+		assertTrue(Arrays.equals(parallel.predict(context)[0], serial.predict(context)[0]));
+
+		TransformerModel.KVCache s = serial.newCache();
+		TransformerModel.KVCache p = parallel.newCache();
+		assertTrue(Arrays.equals(parallel.prime(p, context), serial.prime(s, context)));
+		for (int token : new int[] { 5, 30_000, 1023 }) {
+			double[] expected = serial.extend(s, token);
+			assertTrue(Arrays.equals(parallel.extend(p, token), expected));
+			assertEquals(Arrays.stream(expected).sum(), 1.0, 1e-9);
+		}
+	}
+
 	@Test
 	public void parallelTrainingIsDeterministicForAThreadCount() {
 		TransformerModel first = threaded(3, "a", "b", "c", "d");
@@ -351,5 +385,101 @@ public class TransformerModelTests {
 		assertEquals(restored.vocabulary(), Arrays.asList("x", "y", "z"));
 		assertEquals(restored.nextTokenProbabilities(new int[] { 0, 1 })[2],
 				model.nextTokenProbabilities(new int[] { 0, 1 })[2], 1e-4);
+	}
+
+	// ---- sampled softmax ----
+
+	private static TransformerModel sampling(int vocab, int negatives) {
+		TransformerModel model = new TransformerModel(
+				new TransformerConfig(8, 2, 1, 6, 1e-2, 4, 100_000, 16, 9L, 1, 0, negatives));
+		List<String> words = new ArrayList<>();
+		for (int i = 0; i < vocab; i++) {
+			words.add("w" + i);
+		}
+		model.addTokens(words);
+		return model;
+	}
+
+	@Test
+	public void sampledSoftmaxGradientsMatchFiniteDifferences() {
+		TransformerModel model = sampling(40, 4);
+		int[] sequence = { 3, 17, 5, 17, 30, 2 };
+		int[] candidates = { 2, 5, 9, 17, 22, 30, 31 };   // the targets plus a few others
+		java.util.Random random = new java.util.Random(4);
+		for (TransformerModel.Param p : model.parameters()) {
+			for (int i = 0; i < p.w.length; i++) {
+				p.w[i] += random.nextGaussian() * 0.1;
+			}
+		}
+		model.accumulateGradients(sequence, candidates);
+
+		double eps = 1e-5;
+		double worst = 0.0;
+		String worst_at = "";
+		for (TransformerModel.Param p : model.parameters()) {
+			for (int i = 0; i < p.w.length; i++) {
+				double original = p.w[i];
+				p.w[i] = original + eps;
+				double plus = model.loss(sequence, candidates);
+				p.w[i] = original - eps;
+				double minus = model.loss(sequence, candidates);
+				p.w[i] = original;
+				double numeric = (plus - minus) / (2 * eps);
+				double analytic = p.g[i];
+				double error = Math.abs(numeric - analytic) / Math.max(1e-6, Math.abs(numeric) + Math.abs(analytic));
+				if (Math.abs(numeric - analytic) > 1e-7 && error > worst) {
+					worst = error;
+					worst_at = p.name + "[" + i + "] numeric=" + numeric + " analytic=" + analytic;
+				}
+			}
+		}
+		assertTrue(worst < 1e-4, "worst relative gradient error " + worst + " at " + worst_at);
+		// words outside the candidate set get no output-layer gradient
+		TransformerModel.Param bout = model.parameters().get(2);
+		assertEquals(bout.name, "bout");
+		assertEquals(bout.g[0], 0.0);
+		assertTrue(bout.g[9] != 0.0);
+	}
+
+	@Test
+	public void candidatesAreTheTargetsPlusDistinctNegatives() {
+		TransformerModel model = sampling(1000, 50);
+		List<int[]> batch = Arrays.asList(new int[] { 1, 2, 3, 2 }, new int[] { 9, 8, 7 });
+
+		int[] candidates = model.sampleCandidates(batch);
+
+		assertEquals(candidates.length, 4 + 50);   // distinct targets {2, 3, 8, 7}, plus 50
+		for (int i = 1; i < candidates.length; i++) {
+			assertTrue(candidates[i] > candidates[i - 1], "ascending and distinct");
+		}
+		for (int target : new int[] { 2, 3, 7, 8 }) {
+			assertTrue(Arrays.binarySearch(candidates, target) >= 0, "target " + target + " present");
+		}
+	}
+
+	@Test
+	public void smallVocabulariesKeepTheFullSoftmax() {
+		TransformerModel sampled = sampling(60, 50);
+		TransformerModel full = sampling(60, 0);
+		List<int[]> batch = Arrays.asList(new int[] { 1, 2, 3, 4 }, new int[] { 5, 6, 7 });
+
+		assertEquals(sampled.sampleCandidates(batch), null);
+		assertEquals(Double.doubleToLongBits(sampled.trainStep(batch)), Double.doubleToLongBits(full.trainStep(batch)));
+		assertEquals(sampled.parameters().get(0).w, full.parameters().get(0).w);
+	}
+
+	@Test
+	public void sampledTrainingStillLearnsWithALargeVocabulary() {
+		TransformerModel model = sampling(3000, 64);
+		int[] sequence = { 10, 2000, 7, 2999, 10, 450, 1 };
+		double before = model.loss(sequence);
+
+		for (int i = 0; i < 200; i++) {
+			model.trainStep(Arrays.asList(sequence, sequence));
+		}
+
+		double after = model.loss(sequence);   // exact, full-softmax loss
+		assertTrue(after < before / 4, "exact loss " + before + " -> " + after);
+		assertTrue(model.mayUseSampledSoftmax());
 	}
 }

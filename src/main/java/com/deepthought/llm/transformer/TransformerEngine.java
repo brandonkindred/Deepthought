@@ -21,6 +21,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.deepthought.llm.DecodingSession;
+import com.deepthought.llm.Distribution;
 import com.deepthought.llm.LanguageModelEngine;
 
 /**
@@ -158,7 +159,14 @@ public class TransformerEngine implements LanguageModelEngine {
 					List<int[]> pool = from_fresh ? fresh : replay;
 					batch.add(randomWindow(pool.get(random.nextInt(pool.size()))));
 				}
+				// a sampled-softmax step's own loss covers only the candidates and reads low, so the
+				//  reported first and last losses are measured with the full softmax instead
+				boolean exact = model.mayUseSampledSoftmax() && (s == 0 || s == steps - 1);
+				double measured = exact ? model.exactLoss(batch) : Double.NaN;
 				double loss = model.trainStep(batch);
+				if (exact) {
+					loss = measured;
+				}
 				if (first == null) {
 					first = loss;
 				}
@@ -293,7 +301,7 @@ public class TransformerEngine implements LanguageModelEngine {
 		}
 
 		@Override
-		public Map<String, Double> next() {
+		public Distribution next() {
 			double[] probs = null;
 			if (!primed) {
 				probs = model.prime(cache, tail(ids.size()));
@@ -313,13 +321,8 @@ public class TransformerEngine implements LanguageModelEngine {
 				throw new IllegalStateException("next() called twice without append()");
 			}
 			last_attention = cache.attention();
-			Map<String, Double> distribution = new LinkedHashMap<>(probs.length * 2);
-			for (int v = 0; v < probs.length; v++) {
-				if (probs[v] > 0.0) {
-					distribution.put(model.tokenOf(v), probs[v]);
-				}
-			}
-			return distribution;
+			// the read lock held by this session keeps the vocabulary from growing meanwhile
+			return Distribution.over(model.vocabulary(), probs, model::idOf);
 		}
 
 		@Override

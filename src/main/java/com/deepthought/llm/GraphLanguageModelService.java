@@ -298,7 +298,7 @@ public class GraphLanguageModelService {
 
 			while (generated.size() < max_tokens) {
 				List<String> window = context.subList(Math.max(0, context.size() - context_window), context.size());
-				Map<String, Double> distribution = applyRepetitionPenalty(session.next(), window, penalty);
+				Distribution distribution = session.next().penalize(window, penalty);
 				if (distribution.isEmpty()) {
 					reason = ChatResult.StopReason.no_continuation;
 					break;
@@ -310,7 +310,9 @@ public class GraphLanguageModelService {
 					List<Map<String, Object>> step = session.attention();
 					attention.add(step == null ? Collections.<Map<String, Object>>emptyList() : step);
 				}
-				String next = random == null ? argmax(distribution) : sample(distribution, temperature, top_k, random);
+				String next = random == null
+						? distribution.token(distribution.argmax())
+						: sample(distribution, temperature, top_k, random);
 				generated.add(next);
 				context.add(next);
 				session.append(next);
@@ -360,14 +362,7 @@ public class GraphLanguageModelService {
 		if (penalty <= 1.0 || distribution.isEmpty()) {
 			return distribution;
 		}
-		Map<String, Double> scores = new HashMap<>(distribution);
-		for (String token : new HashSet<>(window)) {
-			Double score = scores.get(token);
-			if (score != null) {
-				scores.put(token, score / penalty);
-			}
-		}
-		return normalize(scores);
+		return Distribution.of(distribution).penalize(window, penalty).toMap();
 	}
 
 	/** Scales non-negative scores to sum to one; empty when they sum to zero. */
@@ -388,60 +383,51 @@ public class GraphLanguageModelService {
 
 	/** Most probable token; ties go to the lexicographically smallest token. */
 	static String argmax(Map<String, Double> distribution) {
-		return ranked(distribution).get(0).getKey();
+		Distribution d = Distribution.of(distribution);
+		return d.token(d.argmax());
+	}
+
+	static String sample(Map<String, Double> distribution, double temperature, int top_k, Random random) {
+		return sample(Distribution.of(distribution), temperature, top_k, random);
 	}
 
 	/**
 	 * Samples from the {@code top_k} most probable tokens after sharpening (temperature < 1)
 	 *  or flattening (temperature > 1) the distribution. Iteration order is the ranked order,
-	 *  so a fixed seed reproduces the same choice.
+	 *  so a fixed seed reproduces the same choice. Selecting the top k is {@code O(V log k)};
+	 *  only {@code top_k = 0} ranks the whole vocabulary.
 	 */
-	static String sample(Map<String, Double> distribution, double temperature, int top_k, Random random) {
-		List<Map.Entry<String, Double>> ranked = ranked(distribution);
-		if (top_k > 0 && ranked.size() > top_k) {
-			ranked = ranked.subList(0, top_k);
-		}
+	static String sample(Distribution distribution, double temperature, int top_k, Random random) {
+		int[] ranked = distribution.top(top_k);
 		// Scale relative to the top probability so the top weight is exactly 1: raising raw
 		//  probabilities to 1/temperature underflows to zero for small temperatures.
-		double top = ranked.get(0).getValue();
-		double[] weights = new double[ranked.size()];
+		double top = distribution.probability(ranked[0]);
+		double[] weights = new double[ranked.length];
 		double total = 0.0;
-		for (int i = 0; i < ranked.size(); i++) {
-			weights[i] = Math.pow(ranked.get(i).getValue() / top, 1.0 / temperature);
+		for (int i = 0; i < ranked.length; i++) {
+			weights[i] = Math.pow(distribution.probability(ranked[i]) / top, 1.0 / temperature);
 			total += weights[i];
 		}
 		if (total <= 0.0 || Double.isNaN(total) || Double.isInfinite(total)) {
-			return ranked.get(0).getKey();
+			return distribution.token(ranked[0]);
 		}
 		double r = random.nextDouble() * total;
 		double cumulative = 0.0;
-		for (int i = 0; i < ranked.size(); i++) {
+		for (int i = 0; i < ranked.length; i++) {
 			cumulative += weights[i];
 			if (r < cumulative) {
-				return ranked.get(i).getKey();
+				return distribution.token(ranked[i]);
 			}
 		}
-		return ranked.get(ranked.size() - 1).getKey();
+		return distribution.token(ranked[ranked.length - 1]);
 	}
 
-	private static List<Map.Entry<String, Double>> ranked(Map<String, Double> distribution) {
-		List<Map.Entry<String, Double>> entries = new ArrayList<>(distribution.entrySet());
-		entries.sort((a, b) -> {
-			int byScore = Double.compare(b.getValue(), a.getValue());
-			return byScore != 0 ? byScore : a.getKey().compareTo(b.getKey());
-		});
-		return entries;
-	}
-
-	private static List<Map<String, Object>> topCandidates(Map<String, Double> distribution, int n) {
+	private static List<Map<String, Object>> topCandidates(Distribution distribution, int n) {
 		List<Map<String, Object>> top = new ArrayList<>();
-		for (Map.Entry<String, Double> entry : ranked(distribution)) {
-			if (top.size() == n) {
-				break;
-			}
+		for (int i : distribution.top(n)) {
 			Map<String, Object> candidate = new LinkedHashMap<>();
-			candidate.put("token", entry.getKey());
-			candidate.put("probability", entry.getValue());
+			candidate.put("token", distribution.token(i));
+			candidate.put("probability", distribution.probability(i));
 			top.add(candidate);
 		}
 		return top;

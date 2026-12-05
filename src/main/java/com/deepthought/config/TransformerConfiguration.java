@@ -33,9 +33,10 @@ public class TransformerConfiguration {
 			@Value("${deepthought.transformer.replay-capacity:1024}") int replay_capacity,
 			@Value("${deepthought.transformer.seed:1234}") long seed,
 			@Value("${deepthought.transformer.threads:0}") int threads,
-			@Value("${deepthought.transformer.cache-slide:0}") int cache_slide) {
+			@Value("${deepthought.transformer.cache-slide:0}") int cache_slide,
+			@Value("${deepthought.transformer.sampled-softmax:1024}") int sampled_softmax) {
 		return new TransformerConfig(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab,
-				replay_capacity, seed, threads, cache_slide);
+				replay_capacity, seed, threads, cache_slide, sampled_softmax);
 	}
 
 	@Bean

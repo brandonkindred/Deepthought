@@ -76,14 +76,14 @@ public class TransformerEngineTests {
 
 		try (DecodingSession session = engine.open(tokens("the quick brown"), 4)) {
 			assertTrue(session.hasContext());
-			Map<String, Double> next = session.next();
+			Map<String, Double> next = session.next().toMap();
 			assertEquals(best(next), "fox");
 			assertEquals(next.values().stream().mapToDouble(Double::doubleValue).sum(), 1.0, 1e-9);
 			List<Map<String, Object>> attention = session.attention();
 			assertNotNull(attention);
 			assertTrue(attention.size() <= TransformerEngine.ATTENTION_TOP);
 			session.append("fox");
-			assertEquals(best(session.next()), "jumps");
+			assertEquals(best(session.next().toMap()), "jumps");
 		}
 	}
 
@@ -105,14 +105,14 @@ public class TransformerEngineTests {
 		engine.learn(tokens("one two three four five ."), 100);
 		Map<String, Double> before;
 		try (DecodingSession session = engine.open(tokens("one two"), 4)) {
-			before = session.next();
+			before = session.next().toMap();
 		}
 
 		TransformerEngine restarted = new TransformerEngine(small(), store);
 
 		assertTrue(restarted.isReady());
 		try (DecodingSession session = restarted.open(tokens("one two"), 4)) {
-			Map<String, Double> after = session.next();
+			Map<String, Double> after = session.next().toMap();
 			assertEquals(best(after), best(before));
 			assertEquals(after.get("three"), before.get("three"), 1e-4);
 		}
@@ -126,10 +126,10 @@ public class TransformerEngineTests {
 		engine.learn(tokens("green limes are sour ."), 150);
 
 		try (DecodingSession session = engine.open(tokens("red apples are"), 4)) {
-			assertEquals(best(session.next()), "sweet");
+			assertEquals(best(session.next().toMap()), "sweet");
 		}
 		try (DecodingSession session = engine.open(tokens("green limes are"), 4)) {
-			assertEquals(best(session.next()), "sour");
+			assertEquals(best(session.next().toMap()), "sour");
 		}
 	}
 
@@ -139,10 +139,10 @@ public class TransformerEngineTests {
 		engine.learn(tokens("the cat sat on the mat . the dog sat on the rug ."), 300);
 
 		try (DecodingSession session = engine.open(tokens("the dog sat on the"), 4)) {
-			assertEquals(best(session.next()), "rug");
+			assertEquals(best(session.next().toMap()), "rug");
 		}
 		try (DecodingSession session = engine.open(tokens("the cat sat on the"), 4)) {
-			assertEquals(best(session.next()), "mat");
+			assertEquals(best(session.next().toMap()), "mat");
 		}
 	}
 
@@ -195,7 +195,7 @@ public class TransformerEngineTests {
 		int reprimes = 0;
 		try (DecodingSession session = engine.open(prompt, 4)) {
 			for (String next : stream) {
-				Map<String, Double> cached = session.next();
+				Map<String, Double> cached = session.next().toMap();
 				int[] context = ids.subList(ids.size() - window, ids.size()).stream().mapToInt(Integer::intValue).toArray();
 				double[] expected = model.predict(context)[0];
 				for (int v = 0; v < expected.length; v++) {
@@ -246,5 +246,22 @@ public class TransformerEngineTests {
 		assertTrue(restarted.isReady());
 		assertEquals(restarted.model().blockSize(), 8);
 		assertEquals(restarted.cacheSlide(), 2, "not 32 / 4 = 8, which would re-prime from one token");
+	}
+
+	@Test
+	public void reportedLossIsExactWhenTheSoftmaxIsSampled() {
+		TransformerEngine large = new TransformerEngine(
+				new TransformerConfig(8, 2, 1, 8, 1e-2, 2, 10_000, 8, 1L, 1, 0, 32), new InMemoryTransformerCheckpointStore());
+		StringBuilder text = new StringBuilder();
+		for (int i = 0; i < 2000; i++) {
+			text.append("w").append(i).append(' ');
+		}
+
+		TrainingResult result = large.learn(tokens(text.toString()), 2);
+
+		// an untrained model scores about ln(V) = 7.6 under the full softmax; a sampled loss over
+		//  ~40 candidates would read about ln(40) = 3.7
+		assertTrue(large.model().mayUseSampledSoftmax());
+		assertEquals(result.getInitialLoss(), Math.log(2000), 0.5);
 	}
 }

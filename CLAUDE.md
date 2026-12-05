@@ -78,6 +78,7 @@ src/main/java/
     │   ├── GraphLanguageModelService.java  # learn / chat / train / vector; shared sampling loop
     │   ├── LanguageModelEngine.java  # Engine interface: context -> next-token distribution
     │   ├── DecodingSession.java      # One generation in progress (next / append / attention)
+    │   ├── Distribution.java         # Array-backed next-token distribution: in-place penalty, O(V) argmax, heap top-k
     │   ├── GraphEngine.java          # PRECEDES edge-voting engine
     │   ├── ElasticVector.java        # Sparse vector assembled from edges
     │   ├── ElasticVectorStore.java   # Persistence interface
@@ -85,7 +86,7 @@ src/main/java/
     │   ├── TextTokenizer.java
     │   ├── ContextEdge.java, EdgeUpdate.java, *Result.java
     │   └── transformer/              # Pure-Java decoder-only transformer engine
-    │       ├── TransformerModel.java # Forward/backward/AdamW, KV-cached decoding, elastic vocabulary, serialization
+    │       ├── TransformerModel.java # Forward/backward/AdamW, KV-cached decoding, sampled softmax, parallel output layer, elastic vocabulary, serialization
     │       ├── TransformerEngine.java# Training, replay buffer, locking, checkpointing
     │       ├── TransformerConfig.java
     │       ├── TransformerCheckpointStore.java (+ Neo4j / InMemory impls)

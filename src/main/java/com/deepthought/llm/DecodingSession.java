@@ -14,9 +14,10 @@ public interface DecodingSession extends AutoCloseable {
 
 	/**
 	 * Distribution over the next token, summing to one, before any repetition penalty or
-	 *  sampling. Empty when the engine has no continuation.
+	 *  sampling. {@link Distribution#isEmpty() Empty} when the engine has no continuation. The
+	 *  caller may modify it; it is only valid until the next {@link #append}.
 	 */
-	Map<String, Double> next();
+	Distribution next();
 
 	/**
 	 * Which context tokens the last {@link #next()} drew on, strongest first, as
