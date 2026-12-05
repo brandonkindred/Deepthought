@@ -85,7 +85,7 @@ src/main/java/
     │   ├── TextTokenizer.java
     │   ├── ContextEdge.java, EdgeUpdate.java, *Result.java
     │   └── transformer/              # Pure-Java decoder-only transformer engine
-    │       ├── TransformerModel.java # Forward/backward/AdamW, elastic vocabulary, serialization
+    │       ├── TransformerModel.java # Forward/backward/AdamW, KV-cached decoding, elastic vocabulary, serialization
     │       ├── TransformerEngine.java# Training, replay buffer, locking, checkpointing
     │       ├── TransformerConfig.java
     │       ├── TransformerCheckpointStore.java (+ Neo4j / InMemory impls)

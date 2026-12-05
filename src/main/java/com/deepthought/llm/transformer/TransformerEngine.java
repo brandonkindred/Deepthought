@@ -245,9 +245,27 @@ public class TransformerEngine implements LanguageModelEngine {
 		}
 	}
 
+	/**
+	 * Decodes with a KV cache: each token costs one position's worth of work rather than a
+	 *  forward pass over the whole window.
+	 *
+	 * Positions are absolute, so once the window is full, adding a token shifts every position
+	 *  and invalidates the cache. Re-priming on every token past {@code block_size} would cost
+	 *  as much as having no cache. Instead, when the cache is full the session re-primes it from
+	 *  the last {@code block_size + 1 - slide} tokens, then extends one token at a time until
+	 *  it fills again. Every prediction still sees at least {@code block_size + 1 - slide}
+	 *  tokens, and priming is amortized over {@code slide} tokens. With {@code slide = 1}
+	 *  every prediction sees exactly the last {@code block_size} tokens, as uncached decoding
+	 *  does.
+	 */
 	private final class Session implements DecodingSession {
 		private final List<String> unknown = new ArrayList<>();
 		private final List<Integer> ids = new ArrayList<>();
+		private final TransformerModel.KVCache cache = model.newCache();
+		private final int slide = Math.min(config.effectiveCacheSlide(), model.blockSize());
+		/** Ids appended since the last {@link #next()}, not yet in the cache. */
+		private final List<Integer> pending = new ArrayList<>();
+		private boolean primed = false;
 		private boolean closed = false;
 		private double[] last_attention;
 
@@ -276,13 +294,25 @@ public class TransformerEngine implements LanguageModelEngine {
 
 		@Override
 		public Map<String, Double> next() {
-			int[] context = new int[ids.size()];
-			for (int i = 0; i < context.length; i++) {
-				context[i] = ids.get(i);
+			double[] probs = null;
+			if (!primed) {
+				probs = model.prime(cache, tail(ids.size()));
+				primed = true;
+				pending.clear();
 			}
-			double[][] prediction = model.predict(context);
-			double[] probs = prediction[0];
-			last_attention = prediction[1];
+			for (int id : pending) {
+				if (cache.isFull()) {
+					// the re-primed tail already ends with every pending id
+					probs = model.prime(cache, tail(model.blockSize() + 1 - slide));
+					break;
+				}
+				probs = model.extend(cache, id);
+			}
+			pending.clear();
+			if (probs == null) {
+				throw new IllegalStateException("next() called twice without append()");
+			}
+			last_attention = cache.attention();
 			Map<String, Double> distribution = new LinkedHashMap<>(probs.length * 2);
 			for (int v = 0; v < probs.length; v++) {
 				if (probs[v] > 0.0) {
@@ -321,6 +351,17 @@ public class TransformerEngine implements LanguageModelEngine {
 				throw new IllegalArgumentException("token '" + token + "' is not in the transformer's vocabulary");
 			}
 			ids.add(id);
+			pending.add(id);
+		}
+
+		/** The last {@code count} ids, or all of them if there are fewer. */
+		private int[] tail(int count) {
+			int start = Math.max(0, ids.size() - count);
+			int[] window = new int[ids.size() - start];
+			for (int i = 0; i < window.length; i++) {
+				window[i] = ids.get(start + i);
+			}
+			return window;
 		}
 
 		@Override
@@ -330,6 +371,11 @@ public class TransformerEngine implements LanguageModelEngine {
 				lock.readLock().unlock();
 			}
 		}
+	}
+
+	/** The live model, for tests in this package. */
+	TransformerModel model() {
+		return model;
 	}
 
 	// ------------------------------------------------------------------ persistence

@@ -249,4 +249,56 @@ public class TransformerModelTests {
 	public void negativeThreadsAreRejected() {
 		new TransformerConfig(8, 2, 1, 4, 1e-2, 1, 10, 0, 1L, -1);
 	}
+
+	// ---- KV cache ----
+
+	private static TransformerModel trainedTiny() {
+		TransformerModel model = modelWith("a", "b", "c", "d", "e");
+		for (int step = 0; step < 15; step++) {
+			model.trainStep(Arrays.asList(new int[] { 0, 3, 1, 4, 2, 2, 0 }, new int[] { 4, 4, 1, 0 }));
+		}
+		return model;
+	}
+
+	@Test
+	public void extendingTheCacheMatchesAFullForwardPass() {
+		TransformerModel model = trainedTiny();
+		int[] tokens = { 2, 0, 4, 1, 3, 3 };   // exactly block_size 6
+		TransformerModel.KVCache cache = model.newCache();
+
+		double[] probs = model.prime(cache, new int[] { tokens[0] });
+		for (int n = 1; n <= tokens.length; n++) {
+			double[][] full = model.predict(Arrays.copyOf(tokens, n));
+			assertEquals(probs, full[0], "distribution after " + n + " tokens");
+			assertEquals(cache.attention(), full[1], "attention after " + n + " tokens");
+			assertEquals(cache.length(), n);
+			if (n < tokens.length) {
+				probs = model.extend(cache, tokens[n]);
+			}
+		}
+		assertTrue(cache.isFull());
+	}
+
+	@Test
+	public void primingALongContextKeepsTheLastBlock() {
+		TransformerModel model = trainedTiny();
+		int[] context = { 0, 1, 2, 3, 4, 0, 1, 2, 3 };
+		TransformerModel.KVCache cache = model.newCache();
+
+		assertEquals(model.prime(cache, context), model.predict(context)[0]);
+		assertEquals(cache.length(), 6);
+	}
+
+	@Test(expectedExceptions = IllegalStateException.class)
+	public void extendingAFullCacheIsRefused() {
+		TransformerModel model = trainedTiny();
+		TransformerModel.KVCache cache = model.newCache();
+		model.prime(cache, new int[] { 0, 1, 2, 3, 4, 0 });
+		model.extend(cache, 1);
+	}
+
+	@Test(expectedExceptions = IllegalArgumentException.class)
+	public void cacheSlideBeyondTheBlockIsRejected() {
+		new TransformerConfig(8, 2, 1, 4, 1e-2, 1, 10, 0, 1L, 0, 5);
+	}
 }

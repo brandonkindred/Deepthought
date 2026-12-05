@@ -226,6 +226,170 @@ public final class TransformerModel {
 		return T;
 	}
 
+	// ------------------------------------------------------------------ cached inference
+
+	/**
+	 * Keys and values of every layer for the positions decoded so far, so the next position
+	 *  costs one position's worth of work instead of a forward pass over the whole window.
+	 *  Belongs to one generation. Read-only use of the model, so caches on separate threads
+	 *  can decode concurrently.
+	 *
+	 * Positions are absolute, so the cache holds at most {@code block_size} positions. When it
+	 *  is full, the caller re-primes it with a shorter tail of the context; see
+	 *  {@link TransformerEngine} for the policy.
+	 */
+	public final class KVCache {
+		private final double[][] keys = new double[L][T * C];
+		private final double[][] values = new double[L][T * C];
+		private int length = 0;
+		private double[] attention;
+
+		/** Positions held; the next {@link #extend} writes position {@code length()}. */
+		public int length() {
+			return length;
+		}
+
+		/** Whether another position fits without re-priming. */
+		public boolean isFull() {
+			return length == T;
+		}
+
+		/**
+		 * Last layer's attention from the latest position over the cached positions, averaged
+		 *  over heads.
+		 */
+		public double[] attention() {
+			return attention;
+		}
+	}
+
+	public KVCache newCache() {
+		return new KVCache();
+	}
+
+	/**
+	 * Discards {@code cache}'s contents and fills it from the last {@code min(length,
+	 *  block_size)} ids of {@code context} in one batched forward pass. Returns the next-token
+	 *  distribution, identical to {@link #predict}.
+	 */
+	public double[] prime(KVCache cache, int[] context) {
+		if (context.length == 0 || V == 0) {
+			throw new IllegalArgumentException("context and vocabulary must be non-empty");
+		}
+		int start = Math.max(0, context.length - T);
+		int n = context.length - start;
+		int[] window = java.util.Arrays.copyOfRange(context, start, context.length);
+		Activations a = new Activations(n, 1);
+		forward(window, n, a, true);
+		int C3 = 3 * C;
+		for (int l = 0; l < L; l++) {
+			for (int t = 0; t < n; t++) {
+				System.arraycopy(a.qkv[l], t * C3 + C, cache.keys[l], t * C, C);
+				System.arraycopy(a.qkv[l], t * C3 + 2 * C, cache.values[l], t * C, C);
+			}
+		}
+		cache.length = n;
+		double[] attention = new double[n];
+		double[] last = a.att[L - 1];
+		for (int h = 0; h < NH; h++) {
+			for (int t2 = 0; t2 < n; t2++) {
+				attention[t2] += last[h * n * n + (n - 1) * n + t2] / NH;
+			}
+		}
+		cache.attention = attention;
+		return java.util.Arrays.copyOf(a.probs, V);
+	}
+
+	/**
+	 * Runs one more position, {@code token} at position {@code cache.length()}, attending to
+	 *  the cached keys and values, and returns the next-token distribution. Performs exactly the
+	 *  arithmetic of the full forward pass in the same order, so the result matches
+	 *  {@link #predict} on the same window.
+	 *
+	 * @throws IllegalStateException if the cache is full
+	 */
+	public double[] extend(KVCache cache, int token) {
+		if (cache.isFull()) {
+			throw new IllegalStateException("KV cache is full; re-prime it with a shorter context");
+		}
+		int pos = cache.length;
+		int n = pos + 1;
+		int hs = C / NH;
+		double scale = 1.0 / Math.sqrt(hs);
+		double[] x = new double[C];
+		for (int c = 0; c < C; c++) {
+			x[c] = wte.w[token * C + c] + wpe.w[pos * C + c];
+		}
+		double[] mean = new double[1];
+		double[] rstd = new double[1];
+		double[] ln = new double[C];
+		double[] qkv = new double[3 * C];
+		double[] atty = new double[C];
+		double[] proj = new double[C];
+		double[] fch = new double[F];
+		double[] fchg = new double[F];
+		double[] scores = new double[n];
+		double[] last_attention = new double[n];
+		for (int l = 0; l < L; l++) {
+			layernormForward(ln, mean, rstd, x, ln1w[l].w, ln1b[l].w, 1);
+			matmulForward(qkv, ln, qkvw[l].w, qkvb[l].w, 1, C, 3 * C);
+			System.arraycopy(qkv, C, cache.keys[l], pos * C, C);
+			System.arraycopy(qkv, 2 * C, cache.values[l], pos * C, C);
+			java.util.Arrays.fill(atty, 0.0);
+			double[] keys = cache.keys[l];
+			double[] values = cache.values[l];
+			for (int h = 0; h < NH; h++) {
+				int q = h * hs;
+				double max = Double.NEGATIVE_INFINITY;
+				for (int t2 = 0; t2 < n; t2++) {
+					int k = t2 * C + h * hs;
+					double dot = 0.0;
+					for (int i = 0; i < hs; i++) {
+						dot += qkv[q + i] * keys[k + i];
+					}
+					dot *= scale;
+					scores[t2] = dot;
+					if (dot > max) {
+						max = dot;
+					}
+				}
+				double sum = 0.0;
+				for (int t2 = 0; t2 < n; t2++) {
+					double e = Math.exp(scores[t2] - max);
+					scores[t2] = e;
+					sum += e;
+				}
+				for (int t2 = 0; t2 < n; t2++) {
+					double p = scores[t2] / sum;
+					int v = t2 * C + h * hs;
+					for (int i = 0; i < hs; i++) {
+						atty[q + i] += p * values[v + i];
+					}
+					if (l == L - 1) {
+						last_attention[t2] += p / NH;
+					}
+				}
+			}
+			matmulForward(proj, atty, attprojw[l].w, attprojb[l].w, 1, C, C);
+			for (int c = 0; c < C; c++) {
+				x[c] += proj[c];
+			}
+			layernormForward(ln, mean, rstd, x, ln2w[l].w, ln2b[l].w, 1);
+			matmulForward(fch, ln, fcw[l].w, fcb[l].w, 1, C, F);
+			geluForward(fchg, fch);
+			matmulForward(proj, fchg, fcprojw[l].w, fcprojb[l].w, 1, F, C);
+			for (int c = 0; c < C; c++) {
+				x[c] += proj[c];
+			}
+		}
+		layernormForward(ln, mean, rstd, x, lnfw.w, lnfb.w, 1);
+		double[] probs = new double[V];
+		outputDistribution(ln, 0, probs, 0);
+		cache.length = n;
+		cache.attention = last_attention;
+		return probs;
+	}
+
 	// ------------------------------------------------------------------ training
 
 	/** Mean cross-entropy of predicting each next token of {@code sequence}, without training. */
@@ -494,27 +658,31 @@ public final class TransformerModel {
 		layernormForward(a.lnf, a.lnfmean, a.lnfrstd, residual, lnfw.w, lnfb.w, n);
 		int first = last_only ? n - 1 : 0;
 		for (int t = first; t < n; t++) {
-			int out = (t - first) * V;
-			double max = Double.NEGATIVE_INFINITY;
-			for (int v = 0; v < V; v++) {
-				double logit = bout.w[v];
-				for (int c = 0; c < C; c++) {
-					logit += a.lnf[t * C + c] * wte.w[v * C + c];
-				}
-				a.probs[out + v] = logit;
-				if (logit > max) {
-					max = logit;
-				}
+			outputDistribution(a.lnf, t * C, a.probs, (t - first) * V);
+		}
+	}
+
+	/** Softmax over the vocabulary of {@code bout + wte · h}, h = {@code hidden[from, from+C)}. */
+	private void outputDistribution(double[] hidden, int from, double[] probs, int out) {
+		double max = Double.NEGATIVE_INFINITY;
+		for (int v = 0; v < V; v++) {
+			double logit = bout.w[v];
+			for (int c = 0; c < C; c++) {
+				logit += hidden[from + c] * wte.w[v * C + c];
 			}
-			double sum = 0.0;
-			for (int v = 0; v < V; v++) {
-				double e = Math.exp(a.probs[out + v] - max);
-				a.probs[out + v] = e;
-				sum += e;
+			probs[out + v] = logit;
+			if (logit > max) {
+				max = logit;
 			}
-			for (int v = 0; v < V; v++) {
-				a.probs[out + v] /= sum;
-			}
+		}
+		double sum = 0.0;
+		for (int v = 0; v < V; v++) {
+			double e = Math.exp(probs[out + v] - max);
+			probs[out + v] = e;
+			sum += e;
+		}
+		for (int v = 0; v < V; v++) {
+			probs[out + v] /= sum;
 		}
 	}
 

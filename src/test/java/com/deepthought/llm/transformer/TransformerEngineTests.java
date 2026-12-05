@@ -167,4 +167,68 @@ public class TransformerEngineTests {
 	private static String best(Map<String, Double> distribution) {
 		return distribution.entrySet().stream().max(Map.Entry.comparingByValue()).get().getKey();
 	}
+
+	// ---- KV cache policy ----
+
+	private static TransformerEngine engineWithSlide(int slide) {
+		TransformerEngine engine = new TransformerEngine(
+				new TransformerConfig(8, 2, 2, 6, 1e-2, 4, 100, 16, 5L, 1, slide), new InMemoryTransformerCheckpointStore());
+		engine.learn(tokens("a b c d e a c e b d ."), 10);
+		return engine;
+	}
+
+	/**
+	 * Decodes 20 tokens (block size 6) and checks every distribution against an uncached forward
+	 *  pass over the window the policy should be showing the model: after the cache fills, the
+	 *  last {@code block_size + 1 - slide} tokens, growing back to {@code block_size}.
+	 */
+	private static void assertCachedDecodingFollowsPolicy(int slide) {
+		TransformerEngine engine = engineWithSlide(slide);
+		TransformerModel model = engine.model();
+		String[] stream = "c e b d . a b c d e a c e b d . a b c d".split(" ");
+		List<String> prompt = tokens("a b c");
+		List<Integer> ids = new java.util.ArrayList<>();
+		for (String t : prompt) {
+			ids.add(model.idOf(t));
+		}
+		int window = ids.size();
+		int reprimes = 0;
+		try (DecodingSession session = engine.open(prompt, 4)) {
+			for (String next : stream) {
+				Map<String, Double> cached = session.next();
+				int[] context = ids.subList(ids.size() - window, ids.size()).stream().mapToInt(Integer::intValue).toArray();
+				double[] expected = model.predict(context)[0];
+				for (int v = 0; v < expected.length; v++) {
+					assertEquals(cached.get(model.tokenOf(v)), expected[v], 1e-12,
+							"token " + model.tokenOf(v) + " with " + ids.size() + " ids, window " + window);
+				}
+				session.append(next);
+				ids.add(model.idOf(next));
+				if (window == 6) {
+					window = 6 + 1 - slide;
+					reprimes++;
+				} else {
+					window++;
+				}
+			}
+		}
+		assertTrue(reprimes > 1, "the stream must overflow the cache more than once");
+	}
+
+	@Test
+	public void slideOfOneReproducesUncachedDecodingExactly() {
+		assertCachedDecodingFollowsPolicy(1);
+	}
+
+	@Test
+	public void largerSlideShortensTheWindowAfterEachOverflow() {
+		assertCachedDecodingFollowsPolicy(2);
+		assertCachedDecodingFollowsPolicy(6);
+	}
+
+	@Test
+	public void defaultSlideIsAQuarterOfTheBlock() {
+		assertEquals(TransformerConfig.defaults().effectiveCacheSlide(), 8);
+		assertEquals(new TransformerConfig(8, 2, 1, 3, 1e-2, 1, 10, 0, 1L).effectiveCacheSlide(), 1);
+	}
 }

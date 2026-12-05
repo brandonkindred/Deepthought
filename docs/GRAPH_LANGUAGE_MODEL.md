@@ -96,6 +96,7 @@ size. `include_candidates=true` returns the top 5 choices per step for inspectio
 | vocabulary cap | 50,000 | `deepthought.transformer.max-vocab` |
 | replay buffer | 1,024 sequences | `deepthought.transformer.replay-capacity` |
 | training threads | one per core (`0`) | `deepthought.transformer.threads` |
+| KV-cache slide | `block_size / 4` (`0`) | `deepthought.transformer.cache-slide` |
 
 Pre-LayerNorm blocks (causal multi-head self-attention, then a 4x GELU MLP), learned
 positional embeddings, and an output layer tied to the token embeddings plus a bias. That
@@ -147,9 +148,37 @@ overwrite each other's saves.
 
 ### Generating
 
-Each step runs a forward pass over the last `block_size` known tokens and takes a softmax
-over the whole vocabulary. That costs O(block_size² · d + vocab · d), and there's no KV
-cache yet. Prompt tokens the transformer has never seen are dropped and listed in
+A session primes a **KV cache** from the prompt: one batched forward pass over the last
+`block_size` known tokens, keeping every layer's keys and values. After that, each generated
+token runs through the network as a single position that attends to the cached keys and
+values. It costs O(layers · d² + context · d + vocab · d) instead of a full forward pass over
+the window. `extend` performs the same arithmetic in the same order as the full pass, so
+its output is bit-identical (`extendingTheCacheMatchesAFullForwardPass`).
+
+**Positions are absolute,** so once the window is full, a new token shifts every position
+and invalidates the cache. Rebuilding on every token past `block_size` would cost as much as
+having no cache. Instead, when the cache is full the session re-primes it from the last
+`block_size + 1 − slide` tokens and then extends one token at a time until it fills again.
+
+- `cache-slide=1` reproduces uncached decoding exactly: every prediction sees the last
+  `block_size` tokens. The cache then only pays off for the first `block_size` tokens.
+- The default, `block_size / 4` (8), lets every prediction see 25–32 tokens instead of
+  exactly 32, and amortizes each rebuild over 8 tokens.
+
+`slideOfOneReproducesUncachedDecodingExactly` and
+`largerSlideShortensTheWindowAfterEachOverflow` check every step against an uncached
+forward pass over the window the policy should be showing.
+
+Milliseconds per generated token (default model, 200 tokens, 4-core cloud VM):
+
+| vocabulary | uncached | cache, slide 1 | cache, slide 8 (default) | speedup |
+|---:|---:|---:|---:|---:|
+| 50 | 2.00 | 1.83 | 0.24 | 8.5× |
+| 2,000 | 2.16 | 1.96 | 0.32 | 6.7× |
+| 10,000 | 2.55 | 2.53 | 0.76 | 3.4× |
+
+At large vocabularies the output layer (vocab × d per token), which no cache can skip,
+dominates. Prompt tokens the transformer has never seen are dropped and listed in
 `unknown_tokens`. With `include_attention=true`, each step also reports the context tokens
 that the last layer's attention (averaged over heads) weighted most. That's the
 transformer's answer to the graph's "which edges voted".
@@ -176,8 +205,7 @@ Milliseconds per step for the default model (batch 8) on a 4-core cloud VM:
 
 Speedup grows with the vocabulary because the per-sequence output layer dominates more of
 each step. With a small vocabulary, thread hand-off and the serial optimizer step take a
-larger share. At 10k words the 256-step cap is about 27 s. There's no KV cache for
-generation yet.
+larger share. At 10k words the 256-step cap is about 27 s.
 
 ## Concurrency and transactions
 

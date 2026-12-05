@@ -18,6 +18,7 @@ public final class TransformerConfig {
 	private final int replay_capacity;
 	private final long seed;
 	private final int threads;
+	private final int cache_slide;
 
 	/** Uses every core for training. */
 	public TransformerConfig(int d_model, int heads, int layers, int block_size, double learning_rate,
@@ -25,12 +26,22 @@ public final class TransformerConfig {
 		this(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab, replay_capacity, seed, 0);
 	}
 
+	/** Default KV-cache slide ({@code block_size / 4}). */
+	public TransformerConfig(int d_model, int heads, int layers, int block_size, double learning_rate,
+			int batch_size, int max_vocab, int replay_capacity, long seed, int threads) {
+		this(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab, replay_capacity, seed,
+				threads, 0);
+	}
+
 	/**
 	 * @param threads training threads per step, at most one per batch sequence; 0 means one per
 	 *        core
+	 * @param cache_slide positions the KV cache gives up each time it fills during generation;
+	 *        1 reproduces uncached output exactly, larger is faster with a slightly shorter
+	 *        context; 0 means {@code block_size / 4}
 	 */
 	public TransformerConfig(int d_model, int heads, int layers, int block_size, double learning_rate,
-			int batch_size, int max_vocab, int replay_capacity, long seed, int threads) {
+			int batch_size, int max_vocab, int replay_capacity, long seed, int threads, int cache_slide) {
 		if (d_model < 1 || heads < 1 || d_model % heads != 0) {
 			throw new IllegalArgumentException("d_model must be a positive multiple of heads");
 		}
@@ -43,7 +54,11 @@ public final class TransformerConfig {
 		if (threads < 0) {
 			throw new IllegalArgumentException("threads cannot be negative (0 means one per core)");
 		}
+		if (cache_slide < 0 || cache_slide > block_size) {
+			throw new IllegalArgumentException("cache_slide must be between 0 and block_size");
+		}
 		this.threads = threads;
+		this.cache_slide = cache_slide;
 		this.d_model = d_model;
 		this.heads = heads;
 		this.layers = layers;
@@ -63,7 +78,7 @@ public final class TransformerConfig {
 	/** Same hyperparameters with another shape; used when a checkpoint dictates the shape. */
 	TransformerConfig withShape(int d_model, int heads, int layers, int block_size) {
 		return new TransformerConfig(d_model, heads, layers, block_size, learning_rate, batch_size, max_vocab,
-				replay_capacity, seed, threads);
+				replay_capacity, seed, threads, cache_slide == 0 || cache_slide <= block_size ? cache_slide : 0);
 	}
 
 	public int getDModel() { return d_model; }
@@ -76,4 +91,10 @@ public final class TransformerConfig {
 	public int getReplayCapacity() { return replay_capacity; }
 	public long getSeed() { return seed; }
 	public int getThreads() { return threads; }
+	public int getCacheSlide() { return cache_slide; }
+
+	/** The slide actually used: {@code cache_slide}, or {@code block_size / 4} (at least 1) when 0. */
+	public int effectiveCacheSlide() {
+		return cache_slide > 0 ? cache_slide : Math.max(1, block_size / 4);
+	}
 }
