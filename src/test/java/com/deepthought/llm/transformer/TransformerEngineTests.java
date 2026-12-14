@@ -104,6 +104,41 @@ public class TransformerEngineTests {
 		}
 	}
 
+	private static TransformerConfig smallWithReplay(int capacity) {
+		return new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, capacity, 3L);
+	}
+
+	/** A lowered replay capacity applies to the buffer restored from an older checkpoint. */
+	@Test
+	public void restoredReplayBufferShrinksToALoweredCapacity() {
+		StringBuilder text = new StringBuilder();
+		for (int i = 0; i < 400; i++) {
+			text.append("w").append(i % 37).append(' ');
+		}
+		engine.learn(tokens(text.toString()), 1);
+		int saved = engine.replay().size();
+		assertTrue(saved > 4, "need more than 4 saved sequences, got " + saved);
+		java.util.Set<String> before = new java.util.HashSet<>();
+		for (int[] sequence : engine.replay()) {
+			before.add(Arrays.toString(sequence));
+		}
+
+		TransformerEngine smaller = new TransformerEngine(smallWithReplay(4), store);
+		assertTrue(smaller.isReady());
+		assertEquals(smaller.replay().size(), 4);
+		for (int[] sequence : smaller.replay()) {
+			assertTrue(before.contains(Arrays.toString(sequence)), "kept a sequence that was never saved");
+		}
+
+		TransformerEngine none = new TransformerEngine(smallWithReplay(0), store);
+		assertTrue(none.isReady());
+		assertTrue(none.replay().isEmpty());
+
+		TransformerEngine same = new TransformerEngine(small(), store);
+		assertTrue(same.isReady());
+		assertEquals(same.replay().size(), saved);
+	}
+
 	@Test
 	public void decodingContinuesALearnedSentence() {
 		engine.learn(tokens("the quick brown fox jumps over the lazy dog ."), 200);

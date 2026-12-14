@@ -473,6 +473,27 @@ public class TransformerEngine implements LanguageModelEngine {
 			replay.clear();
 			replay.addAll(sequences);
 			replay_seen = seen;
+			fitReplayToCapacity();
 		}
+	}
+
+	/**
+	 * Shrinks a restored replay buffer to the configured capacity, which may have been lowered
+	 *  since the checkpoint was saved. {@link #remember} only replaces slots below the capacity,
+	 *  so anything past it would otherwise stay forever. A uniform subsample of a reservoir
+	 *  sample is still a uniform sample of everything seen.
+	 */
+	private void fitReplayToCapacity() {
+		int capacity = config.getReplayCapacity();
+		if (replay.size() <= capacity) {
+			return;
+		}
+		Collections.shuffle(replay, random);
+		replay.subList(capacity, replay.size()).clear();
+	}
+
+	/** Sequences in the replay buffer, for tests in this package. */
+	List<int[]> replay() {
+		return Collections.unmodifiableList(replay);
 	}
 }
