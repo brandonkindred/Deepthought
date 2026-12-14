@@ -56,7 +56,8 @@ public class TransformerEngine implements LanguageModelEngine {
 	private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 	private final Random random;
 
-	private boolean loaded = false;
+	/** Written under the write lock; volatile so readers can skip the lock once it is set. */
+	private volatile boolean loaded = false;
 	private TransformerModel model;
 	private final List<int[]> replay = new ArrayList<>();
 	private long replay_seen = 0;
@@ -75,12 +76,12 @@ public class TransformerEngine implements LanguageModelEngine {
 	/** True once the model has taken at least one optimizer step. */
 	@Override
 	public boolean isReady() {
-		lock.writeLock().lock();
+		load();
+		lock.readLock().lock();
 		try {
-			ensureLoaded();
 			return model != null && model.trainedSteps() > 0;
 		} finally {
-			lock.writeLock().unlock();
+			lock.readLock().unlock();
 		}
 	}
 
@@ -139,12 +140,12 @@ public class TransformerEngine implements LanguageModelEngine {
 
 	/** Copy of {@code token}'s embedding, or {@code null} when the transformer has never seen it. */
 	public double[] embedding(String token) {
-		lock.writeLock().lock();
+		load();
+		lock.readLock().lock();
 		try {
-			ensureLoaded();
 			return model == null ? null : model.embedding(token);
 		} finally {
-			lock.writeLock().unlock();
+			lock.readLock().unlock();
 		}
 	}
 
@@ -240,7 +241,7 @@ public class TransformerEngine implements LanguageModelEngine {
 	/** @throws IllegalStateException if the transformer has not been trained yet */
 	@Override
 	public DecodingSession open(List<String> prompt, int context_window) {
-		isReady();  // loads the checkpoint if needed; the read lock below can't upgrade to do it
+		load();  // the read lock below can't upgrade to load the checkpoint itself
 		lock.readLock().lock();
 		try {
 			if (model == null || model.trainedSteps() == 0) {
@@ -391,6 +392,23 @@ public class TransformerEngine implements LanguageModelEngine {
 	}
 
 	// ------------------------------------------------------------------ persistence
+
+	/**
+	 * Loads the checkpoint unless that has already happened. Only the first call takes the
+	 *  write lock: read-only callers (readiness checks, decoding sessions, embeddings) must not
+	 *  queue behind sessions that hold the read lock for a whole reply.
+	 */
+	private void load() {
+		if (loaded) {
+			return;
+		}
+		lock.writeLock().lock();
+		try {
+			ensureLoaded();
+		} finally {
+			lock.writeLock().unlock();
+		}
+	}
 
 	/** Loads the checkpoint once, lazily, so the application starts even while the store is down. Caller holds the write lock. */
 	private void ensureLoaded() {

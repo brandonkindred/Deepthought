@@ -70,6 +70,40 @@ public class TransformerEngineTests {
 		assertFalse(engine.isReady());
 	}
 
+	/**
+	 * Decoding is read-only, so a session that is still generating must not hold up another
+	 *  request's readiness check or session. They used to take the write lock and wait for the
+	 *  open session to close.
+	 */
+	@Test(timeOut = 20_000)
+	public void concurrentChatsDoNotWaitForEachOther() throws Exception {
+		engine.learn(tokens("the quick brown fox jumps over the lazy dog ."), 20);
+		java.util.concurrent.ExecutorService other = java.util.concurrent.Executors.newSingleThreadExecutor();
+		try (DecodingSession first = engine.open(tokens("the quick"), 4)) {
+			first.next();
+			java.util.concurrent.Future<String> second = other.submit(() -> {
+				assertTrue(engine.isReady());
+				try (DecodingSession session = engine.open(tokens("the lazy"), 4)) {
+					return session.next().toMap().isEmpty() ? null : "decoded";
+				}
+			});
+			assertEquals(second.get(5, java.util.concurrent.TimeUnit.SECONDS), "decoded");
+			first.append("brown");
+			first.next();
+		} finally {
+			other.shutdownNow();
+		}
+	}
+
+	@Test
+	public void theCheckpointLoadsBeforeTheFirstSessionOpens() {
+		engine.learn(tokens("the quick brown fox jumps over the lazy dog ."), 20);
+		TransformerEngine restarted = new TransformerEngine(small(), store);
+		try (DecodingSession session = restarted.open(tokens("the quick"), 4)) {
+			assertTrue(session.hasContext());
+		}
+	}
+
 	@Test
 	public void decodingContinuesALearnedSentence() {
 		engine.learn(tokens("the quick brown fox jumps over the lazy dog ."), 200);
