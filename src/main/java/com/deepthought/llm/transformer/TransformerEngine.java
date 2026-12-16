@@ -73,7 +73,11 @@ public class TransformerEngine implements LanguageModelEngine {
 		return NAME;
 	}
 
-	/** True once the model has taken at least one optimizer step. */
+	/**
+	 * True once the model has taken at least one optimizer step.
+	 *
+	 * @throws TransformerUnavailableException if its checkpoint cannot be loaded
+	 */
 	@Override
 	public boolean isReady() {
 		load();
@@ -238,7 +242,10 @@ public class TransformerEngine implements LanguageModelEngine {
 
 	// ------------------------------------------------------------------ decoding
 
-	/** @throws IllegalStateException if the transformer has not been trained yet */
+	/**
+	 * @throws IllegalStateException if the transformer has not been trained yet
+	 * @throws TransformerUnavailableException if its checkpoint cannot be loaded
+	 */
 	@Override
 	public DecodingSession open(List<String> prompt, int context_window) {
 		load();  // the read lock below can't upgrade to load the checkpoint itself
@@ -248,7 +255,9 @@ public class TransformerEngine implements LanguageModelEngine {
 				throw new IllegalStateException("the transformer has not been trained yet; call /learn-llm first");
 			}
 			return new Session(prompt);
-		} catch (RuntimeException e) {
+		} catch (Throwable e) {
+			// an Error here (say, OutOfMemoryError allocating the KV cache) would otherwise leave
+			//  the read lock held forever and block every later training call
 			lock.readLock().unlock();
 			throw e;
 		}
@@ -415,15 +424,25 @@ public class TransformerEngine implements LanguageModelEngine {
 		if (loaded) {
 			return;
 		}
-		byte[] checkpoint = store.load(MODEL_NAME);
+		byte[] checkpoint;
+		try {
+			checkpoint = store.load(MODEL_NAME);
+		} catch (RuntimeException e) {
+			throw new TransformerUnavailableException("the transformer checkpoint store is unavailable", e);
+		}
 		if (checkpoint != null) {
 			try {
 				restore(checkpoint);
-				log.info("loaded transformer checkpoint: {} tokens, {} parameters, {} steps",
-						model.vocabSize(), model.parameterCount(), model.trainedSteps());
-			} catch (IOException e) {
-				throw new UncheckedIOException("could not read the transformer checkpoint", e);
+			} catch (IOException | RuntimeException e) {
+				// leave model and replay untouched: a later save must not overwrite a checkpoint
+				//  that only this version failed to read
+				model = null;
+				replay.clear();
+				replay_seen = 0;
+				throw new TransformerUnavailableException("could not read the transformer checkpoint", e);
 			}
+			log.info("loaded transformer checkpoint: {} tokens, {} parameters, {} steps",
+					model.vocabSize(), model.parameterCount(), model.trainedSteps());
 		}
 		loaded = true;
 	}

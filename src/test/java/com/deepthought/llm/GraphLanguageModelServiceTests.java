@@ -18,7 +18,9 @@ import org.testng.annotations.Test;
 import com.deepthought.api.dto.ChatLlmRequest;
 import com.deepthought.llm.transformer.InMemoryTransformerCheckpointStore;
 import com.deepthought.llm.transformer.TransformerConfig;
+import com.deepthought.llm.transformer.TransformerCheckpointStore;
 import com.deepthought.llm.transformer.TransformerEngine;
+import com.deepthought.llm.transformer.TransformerUnavailableException;
 
 @Test(groups = "Regression")
 public class GraphLanguageModelServiceTests {
@@ -406,6 +408,149 @@ public class GraphLanguageModelServiceTests {
 		TransformerEngine engine = new TransformerEngine(
 				new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 64, 3L), new InMemoryTransformerCheckpointStore());
 		return new GraphLanguageModelService(store, java.util.Optional.of(engine));
+	}
+
+	/** A checkpoint store whose behaviour each test sets: healthy, broken bytes, unreachable, or refusing saves. */
+	private static final class FaultyCheckpointStore extends InMemoryTransformerCheckpointStore {
+		volatile byte[] junk;
+		volatile boolean unreachable;
+		volatile boolean refuse_saves;
+
+		@Override
+		public byte[] load(String name) {
+			if (unreachable) {
+				throw new IllegalStateException("connection refused");
+			}
+			return junk != null ? junk : super.load(name);
+		}
+
+		@Override
+		public void save(String name, byte[] checkpoint) {
+			if (refuse_saves) {
+				throw new IllegalStateException("write refused");
+			}
+			super.save(name, checkpoint);
+		}
+	}
+
+	private GraphLanguageModelService withTransformer(TransformerCheckpointStore checkpoints) {
+		TransformerEngine engine = new TransformerEngine(new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 64, 3L),
+				checkpoints);
+		return new GraphLanguageModelService(store, java.util.Optional.of(engine));
+	}
+
+	@Test
+	public void autoAnswersWithTheGraphWhileTheCheckpointIsUnreadable() {
+		FaultyCheckpointStore checkpoints = new FaultyCheckpointStore();
+		checkpoints.junk = new byte[] { 1, 2, 3 };
+		GraphLanguageModelService both = withTransformer(checkpoints);
+		new GraphLanguageModelService(store).learn("the cat sat on the mat .", 2);
+
+		ChatResult result = both.chat(greedy("the cat"));
+		assertEquals(result.getEngine(), "graph");
+		assertEquals(result.getReply(), "sat on the mat.");
+
+		ChatLlmRequest pinned = greedy("the cat");
+		pinned.setEngine("transformer");
+		try {
+			both.chat(pinned);
+			throw new AssertionError("a pinned transformer should report the broken checkpoint");
+		} catch (TransformerUnavailableException expected) {
+			// 503, not a 400 or a silently empty model
+		}
+	}
+
+	@Test
+	public void autoAnswersWithTheGraphWhileTheStoreIsDownAndRecoversAfter() {
+		FaultyCheckpointStore checkpoints = new FaultyCheckpointStore();
+		GraphLanguageModelService both = withTransformer(checkpoints);
+		checkpoints.unreachable = true;
+		new GraphLanguageModelService(store).learn("the quick brown fox jumps over the lazy dog .", 4);
+		assertEquals(both.chat(greedy("the quick")).getEngine(), "graph");
+
+		checkpoints.unreachable = false;
+		both.learn("the quick brown fox jumps over the lazy dog .", 4, 200);
+		assertEquals(both.chat(greedy("the quick")).getEngine(), "transformer", "the load is retried once the store is back");
+	}
+
+	@Test
+	public void aFailedTransformerStepLeavesTheGraphUntouched() {
+		FaultyCheckpointStore checkpoints = new FaultyCheckpointStore();
+		GraphLanguageModelService both = withTransformer(checkpoints);
+
+		checkpoints.junk = new byte[] { 1, 2, 3 };
+		try {
+			both.learn("the cat sat on the mat .", 2, 5);
+			throw new AssertionError("learn should fail while the checkpoint is unreadable");
+		} catch (TransformerUnavailableException expected) {
+			// nothing committed
+		}
+		assertEquals(store.dimension(), 0L);
+		assertTrue(store.edges.isEmpty());
+
+		checkpoints.junk = null;
+		checkpoints.refuse_saves = true;
+		try {
+			both.learn("the cat sat on the mat .", 2, 5);
+			throw new AssertionError("learn should fail when the checkpoint can't be saved");
+		} catch (IllegalStateException expected) {
+			// nothing committed
+		}
+		assertEquals(store.dimension(), 0L, "a retry must not count the same edges twice");
+
+		checkpoints.refuse_saves = false;
+		both.learn("the cat sat on the mat .", 2, 5);
+		assertEquals(store.edges.get("the").get("cat")[0], 1L);
+	}
+
+	@Test
+	public void autoFallsBackToTheGraphForWordsOnlyTheGraphKnows() {
+		GraphLanguageModelService both = withTransformer();
+		both.learn("the quick brown fox jumps over the lazy dog .", 4, 50);
+		// learned before the transformer existed: only the graph has these words
+		new GraphLanguageModelService(store).learn("cat sat on the mat .", 2);
+
+		ChatResult result = both.chat(greedy("cat sat"));
+
+		assertEquals(result.getEngine(), "graph");
+		assertEquals(result.getReply(), "on the mat.");
+		assertTrue(result.getUnknownTokens().isEmpty(), "unknown tokens come from the engine that answered");
+	}
+
+	@Test
+	public void aRejectedEngineLearnsNothing() {
+		ChatLlmRequest disabled = greedy("a b c");
+		disabled.setEngine("transformer");
+		disabled.setLearn(true);
+		try {
+			service.chat(disabled);
+			throw new AssertionError("a disabled transformer should be rejected");
+		} catch (IllegalStateException expected) {
+			// 409
+		}
+		assertEquals(store.dimension(), 0L);
+
+		GraphLanguageModelService both = withTransformer();
+		ChatLlmRequest untrained = greedy("a");
+		untrained.setEngine("transformer");
+		untrained.setLearn(true);
+		try {
+			both.chat(untrained);
+			throw new AssertionError("an untrained transformer should be rejected");
+		} catch (IllegalStateException expected) {
+			// 409
+		}
+		assertEquals(store.dimension(), 0L);
+	}
+
+	@Test
+	public void autoUsesATransformerTrainedByTheSameRequest() {
+		GraphLanguageModelService both = withTransformer();
+		ChatLlmRequest request = greedy("the quick brown fox jumps over the lazy dog .");
+		request.setLearn(true);
+		request.setMaxTokens(1);
+
+		assertEquals(both.chat(request).getEngine(), "transformer");
 	}
 
 	@Test

@@ -181,8 +181,9 @@ paths:
       description: |
         Tokenizes the text, gives each new token a vector index and strengthens a
         PRECEDES edge from every token to each of the next `window` tokens. Tokens that
-        never appear near each other get no edge. Runs in one transaction. Then trains the
-        transformer on the same tokens for `transformer_steps` optimizer steps and saves it.
+        never appear near each other get no edge. Runs in one transaction. The transformer
+        trains on the same tokens for `transformer_steps` optimizer steps and is saved first;
+        if that fails, the graph is left unchanged, so the request can be retried.
       requestBody:
         required: true
         content:
@@ -198,6 +199,12 @@ paths:
                 $ref: '#/components/schemas/LearnLlmResult'
         '400':
           description: Empty text, text over 1,000,000 characters, window outside 1-16, or transformer_steps outside 0-5000.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The transformer checkpoint can't be loaded; nothing was learned.
           content:
             application/json:
               schema:
@@ -235,6 +242,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: The transformer checkpoint can't be loaded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /chat-llm:
     post:
@@ -245,7 +258,10 @@ paths:
         decoder-only transformer over the last block_size (default 32) tokens. `graph` lets
         each of the last `context_window` tokens vote with its edge counts at its distance
         from the next position, weighted by 1/distance. `auto` (default) uses the
-        transformer once it has been trained, the graph until then.
+        transformer once it has been trained, the graph until then. `auto` also answers with
+        the graph when the transformer knows none of the prompt's words, or while its
+        checkpoint can't be loaded. A named engine is checked before `learn=true` learns
+        anything, so a rejected request changes nothing.
       requestBody:
         required: true
         content:
@@ -267,6 +283,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: engine=transformer, but the transformer is disabled or untrained.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: engine=transformer, or learn=true, while the transformer checkpoint can't be loaded.
           content:
             application/json:
               schema:

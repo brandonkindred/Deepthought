@@ -239,6 +239,51 @@ public class TransformerModelTests {
 		}
 	}
 
+	/**
+	 * An interrupt mid-step must not leave pool workers writing gradients after
+	 *  {@code trainStep} returns: by then the engine has released its write lock, so a late
+	 *  write would corrupt the next step. The step finishes and the interrupt flag survives.
+	 */
+	@Test(timeOut = 60_000)
+	public void anInterruptedStepLeavesNoWorkerRunning() throws Exception {
+		TransformerModel model = new TransformerModel(new TransformerConfig(64, 4, 2, 32, 1e-3, 4, 30_000, 16, 7L, 4, 0, 0));
+		List<String> words = new ArrayList<>();
+		for (int i = 0; i < 20_000; i++) {
+			words.add("w" + i);
+		}
+		model.addTokens(words);
+		List<int[]> batch = batchOf(4, 20_000, 9);
+		for (int i = 0; i < batch.size(); i++) {
+			int[] longer = new int[33];
+			for (int j = 0; j < longer.length; j++) {
+				longer[j] = (batch.get(i)[j % batch.get(i).length] * 31 + j) % 20_000;
+			}
+			batch.set(i, longer);
+		}
+		double[] gradients = model.parameters().get(0).g;
+		double[][] snapshot = new double[1][];
+		Throwable[] failure = new Throwable[1];
+		boolean[] interrupted = new boolean[1];
+		Thread trainer = new Thread(() -> {
+			try {
+				model.trainStep(batch);
+			} catch (Throwable e) {
+				failure[0] = e;
+			}
+			interrupted[0] = Thread.currentThread().isInterrupted();
+			snapshot[0] = gradients.clone();
+		});
+		trainer.start();
+		Thread.sleep(100);
+		trainer.interrupt();
+		trainer.join();
+		Thread.sleep(500);  // a worker still running would keep writing in this time
+
+		assertNull(failure[0], "the step should finish rather than abandon its workers");
+		assertTrue(interrupted[0], "the interrupt flag is restored for the caller");
+		assertTrue(Arrays.equals(gradients, snapshot[0]), "a worker wrote gradients after trainStep returned");
+	}
+
 	@Test
 	public void parallelTrainingIsDeterministicForAThreadCount() {
 		TransformerModel first = threaded(3, "a", "b", "c", "d");

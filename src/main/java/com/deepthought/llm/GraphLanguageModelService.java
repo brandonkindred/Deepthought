@@ -20,6 +20,7 @@ import org.springframework.stereotype.Service;
 import com.deepthought.api.dto.ChatLlmRequest;
 import com.deepthought.llm.transformer.TrainingResult;
 import com.deepthought.llm.transformer.TransformerEngine;
+import com.deepthought.llm.transformer.TransformerUnavailableException;
 
 /**
  * Front door of the language model endpoints. Owns what every engine shares (validation,
@@ -113,12 +114,16 @@ public class GraphLanguageModelService {
 			throw new IllegalArgumentException("transformer_steps must be between 0 and " + TransformerEngine.MAX_STEPS);
 		}
 
+		// The transformer trains first. If it fails (checkpoint unavailable, save refused), the
+		//  request fails before the graph commits anything, so a retry can't count the same edges
+		//  twice. The reverse failure, the graph commit failing after training, only means a
+		//  retry trains on the text once more.
+		TrainingResult training = transformer == null ? null : transformer.learn(tokens, transformer_steps);
 		Set<String> distinct = new LinkedHashSet<>(tokens);
 		List<EdgeUpdate> updates = cooccurrences(tokens, w);
 		int new_tokens = store.learn(distinct, updates);
 		long dimension = store.dimension();
 		log.debug("learned {} tokens ({} new), {} edges, window {}", tokens.size(), new_tokens, updates.size(), w);
-		TrainingResult training = transformer == null ? null : transformer.learn(tokens, transformer_steps);
 		return new LearnResult(tokens.size(), distinct.size(), new_tokens, updates.size(), w, dimension, training);
 	}
 
@@ -269,22 +274,31 @@ public class GraphLanguageModelService {
 		if (context.isEmpty()) {
 			throw new IllegalArgumentException("prompt contains no tokens");
 		}
-		// Learn only after every option is validated: learning commits, so a request rejected
-		//  afterwards would still have changed the model.
-		String engine_name = request.getEngine() == null ? ENGINE_AUTO : request.getEngine().trim().toLowerCase();
-		if (!engine_name.equals(ENGINE_AUTO) && !engine_name.equals(GraphEngine.NAME)
-				&& !engine_name.equals(TransformerEngine.NAME)) {
-			throw new IllegalArgumentException("engine must be auto, graph or transformer");
-		}
+		// Learn only after every option, the engine included, is validated: learning commits, so
+		//  a request rejected afterwards would still have changed the model. A named engine must
+		//  be usable before this request learns anything; auto is chosen afterwards, so a
+		//  transformer trained by this very request is used.
+		boolean auto = request.getEngine() == null || request.getEngine().trim().toLowerCase().equals(ENGINE_AUTO);
+		LanguageModelEngine engine = auto ? null : selectEngine(request.getEngine());
 		if (Boolean.TRUE.equals(request.getLearn())) {
 			learn(request.getPrompt(), context_window);
 		}
-		LanguageModelEngine engine = selectEngine(request.getEngine());
+		if (auto) {
+			engine = selectEngine(ENGINE_AUTO);
+		}
 		List<List<Map<String, Object>>> candidates = include_candidates ? new ArrayList<>() : null;
 		List<List<Map<String, Object>>> attention = Boolean.TRUE.equals(request.getIncludeAttention())
 				? new ArrayList<>() : null;
 
-		try (DecodingSession session = engine.open(context, context_window)) {
+		DecodingSession opened = engine.open(context, context_window);
+		if (auto && engine != graph && !opened.hasContext()) {
+			// Every prompt word is new to the transformer; the graph may still know them, for
+			//  instance from text learned before the transformer existed or past its max-vocab.
+			opened.close();
+			engine = graph;
+			opened = graph.open(context, context_window);
+		}
+		try (DecodingSession session = opened) {
 			List<String> unknown = session.unknownTokens();
 			if (!session.hasContext()) {
 				return new ChatResult("", new ArrayList<>(), ChatResult.StopReason.unknown_prompt, unknown,
@@ -328,10 +342,12 @@ public class GraphLanguageModelService {
 
 	/**
 	 * {@code auto} (or {@code null}): the transformer once it has been trained, the graph
-	 *  otherwise.
+	 *  otherwise, including while the transformer's checkpoint can't be loaded.
 	 *
 	 * @throws IllegalArgumentException for an unknown engine name
 	 * @throws IllegalStateException if the transformer is named but disabled or untrained
+	 * @throws TransformerUnavailableException if the transformer is named and its checkpoint
+	 *         can't be loaded
 	 */
 	LanguageModelEngine selectEngine(String name) {
 		String requested = name == null ? ENGINE_AUTO : name.trim().toLowerCase();
@@ -348,7 +364,15 @@ public class GraphLanguageModelService {
 			return transformer;
 		}
 		if (requested.equals(ENGINE_AUTO)) {
-			return transformer != null && transformer.isReady() ? transformer : graph;
+			if (transformer == null) {
+				return graph;
+			}
+			try {
+				return transformer.isReady() ? transformer : graph;
+			} catch (TransformerUnavailableException e) {
+				log.warn("transformer unavailable, answering with the graph engine: {}", e.getMessage());
+				return graph;
+			}
 		}
 		throw new IllegalArgumentException("engine must be auto, graph or transformer");
 	}

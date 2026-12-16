@@ -10,7 +10,9 @@ A language model with two engines trained on the same text:
   vectors do. It's trained on CPU at learn time and checkpointed in Neo4j.
 
 `/chat-llm` generates with the transformer once it has been trained and with the graph until
-then. A request can pin either one with `engine`.
+then. A request can pin either one with `engine`. With the default `auto`, the graph also
+answers when the transformer knows none of the prompt's words (text learned before the
+transformer existed, or past its `max-vocab`), and while its checkpoint can't be loaded.
 
 ## Design
 
@@ -119,7 +121,10 @@ stored in its checkpoint and ordered by first appearance. It doesn't reuse the g
 
 ### Learning
 
-`/learn-llm` runs the graph learn first. Then it cuts the token stream into
+`/learn-llm` trains the transformer first and commits the graph learn after. If training or
+the checkpoint save fails, the request fails before the graph has changed, so a retry can't
+count the same edges twice. (If the graph commit is what fails, a retry only trains the
+transformer on that text once more.) Training cuts the token stream into
 `block_size + 1` sequences and runs `transformer_steps` AdamW steps. When the field is
 omitted, the budget is 16 per sequence, clamped to 32–256. Each batch draws about 75% from
 the new text and 25% from the replay buffer. The buffer is a reservoir sample, so it stays a
@@ -143,7 +148,10 @@ still read undertrained. The model and the buffer are checkpointed after every r
 `checkpoint` is a Base64 string of a gzipped binary. It holds the shape, vocabulary, weights
 (as 32-bit floats) and the replay buffer. Adam's moment estimates aren't saved, so a
 reloaded model re-warms its optimizer over a few steps. The checkpoint is loaded lazily on
-first use, so the application still starts while Neo4j is down. **Last writer wins:** two
+first use, so the application still starts while Neo4j is down. If it can't be loaded (the
+store is unreachable, or the bytes aren't a checkpoint this version reads), nothing is
+overwritten. Requests that need the transformer get **503** and the load is retried on the
+next one; `engine=auto` chats answer with the graph meanwhile. **Last writer wins:** two
 application instances that train concurrently each keep their own in-memory model and
 overwrite each other's saves.
 

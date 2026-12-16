@@ -46,6 +46,10 @@ public final class TransformerModel {
 	 */
 	static final int FORMAT_VERSION = 2;
 
+	/** Sanity bounds for reading a checkpoint, so corrupt bytes fail cleanly instead of exhausting memory. */
+	private static final int MAX_CHECKPOINT_VOCAB = 10_000_000;
+	private static final int MAX_TOKEN_BYTES = 1 << 20;
+
 	/**
 	 * Words per softmax chunk. The output layer reduces each chunk separately and then combines
 	 *  the chunks in order, whether one thread does them all or several share them, so the
@@ -463,12 +467,9 @@ public final class TransformerModel {
 				final double[][] gs = buffers[w];
 				tasks.add(() -> runSlice(items, from, to, scale, gs, candidates));
 			}
-			List<Future<Double>> results;
-			try {
-				results = ComputePool.get().invokeAll(tasks);
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-				throw new IllegalStateException("transformer training was interrupted", e);
+			List<Future<Double>> results = new ArrayList<>(workers);
+			for (Callable<Double> task : tasks) {
+				results.add(ComputePool.get().submit(task));
 			}
 			List<Double> slice_losses = await(results);
 			for (int w = 0; w < workers; w++) {
@@ -907,27 +908,45 @@ public final class TransformerModel {
 		await(rest);
 	}
 
-	/** Waits for every future, rethrowing the first failure unwrapped. */
+	/**
+	 * Waits for every future, then rethrows the first failure unwrapped. An interrupt doesn't cut
+	 *  the wait short: the workers write into this model's buffers, so returning while any of
+	 *  them still runs would let them corrupt whatever runs next. The step finishes, and the
+	 *  interrupt flag is restored for the caller to act on.
+	 */
 	private static <T> List<T> await(List<? extends Future<? extends T>> futures) {
 		List<T> results = new ArrayList<>(futures.size());
-		try {
-			for (Future<? extends T> future : futures) {
-				results.add(future.get());
+		Throwable failure = null;
+		boolean interrupted = false;
+		for (Future<? extends T> future : futures) {
+			while (true) {
+				try {
+					results.add(future.get());
+					break;
+				} catch (InterruptedException e) {
+					interrupted = true;
+				} catch (ExecutionException e) {
+					if (failure == null) {
+						failure = e.getCause();
+					}
+					results.add(null);
+					break;
+				}
 			}
-			return results;
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new IllegalStateException("transformer computation was interrupted", e);
-		} catch (ExecutionException e) {
-			Throwable cause = e.getCause();
-			if (cause instanceof RuntimeException) {
-				throw (RuntimeException) cause;
-			}
-			if (cause instanceof Error) {
-				throw (Error) cause;
-			}
-			throw new IllegalStateException(cause);
 		}
+		if (interrupted) {
+			Thread.currentThread().interrupt();
+		}
+		if (failure instanceof RuntimeException) {
+			throw (RuntimeException) failure;
+		}
+		if (failure instanceof Error) {
+			throw (Error) failure;
+		}
+		if (failure != null) {
+			throw new IllegalStateException(failure);
+		}
+		return results;
 	}
 
 	/**
@@ -1281,15 +1300,28 @@ public final class TransformerModel {
 		int nh = in.readInt();
 		int l = in.readInt();
 		int t = in.readInt();
-		TransformerModel model = new TransformerModel(settings.withShape(c, nh, l, t));
+		TransformerConfig shape;
+		try {
+			shape = settings.withShape(c, nh, l, t);
+		} catch (IllegalArgumentException e) {
+			throw new IOException("checkpoint has an invalid shape: " + e.getMessage(), e);
+		}
+		TransformerModel model = new TransformerModel(shape);
 		model.trained_steps = in.readLong();
 		int v = in.readInt();
+		if (v < 0 || v > MAX_CHECKPOINT_VOCAB) {
+			throw new IOException("checkpoint vocabulary size " + v + " is out of range");
+		}
 		List<String> tokens = new ArrayList<>(v);
 		for (int i = 0; i < v; i++) {
 			if (version == 1) {
 				tokens.add(in.readUTF());
 			} else {
-				byte[] utf8 = new byte[in.readInt()];
+				int bytes = in.readInt();
+				if (bytes < 0 || bytes > MAX_TOKEN_BYTES) {
+					throw new IOException("checkpoint token length " + bytes + " is out of range");
+				}
+				byte[] utf8 = new byte[bytes];
 				in.readFully(utf8);
 				tokens.add(new String(utf8, StandardCharsets.UTF_8));
 			}

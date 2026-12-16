@@ -25,6 +25,7 @@ import com.deepthought.llm.GraphLanguageModelService;
 import com.deepthought.llm.LearnResult;
 import com.deepthought.llm.TokenVectorResult;
 import com.deepthought.llm.transformer.TrainingResult;
+import com.deepthought.llm.transformer.TransformerUnavailableException;
 
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -118,6 +119,14 @@ public class GraphLanguageModelController {
 	@ResponseBody
 	public Map<String, String> handleIllegalState(IllegalStateException e) {
 		log.debug("graph language model not ready: {}", e.getMessage());
+		return error(e.getMessage());
+	}
+
+	@ExceptionHandler(TransformerUnavailableException.class)
+	@ResponseStatus(HttpStatus.SERVICE_UNAVAILABLE)
+	@ResponseBody
+	public Map<String, String> handleTransformerUnavailable(TransformerUnavailableException e) {
+		log.warn("transformer unavailable: {}", e.getMessage(), e);
 		return error(e.getMessage());
 	}
 
