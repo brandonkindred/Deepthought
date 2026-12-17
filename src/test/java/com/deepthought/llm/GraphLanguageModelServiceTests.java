@@ -406,7 +406,7 @@ public class GraphLanguageModelServiceTests {
 
 	private GraphLanguageModelService withTransformer() {
 		TransformerEngine engine = new TransformerEngine(
-				new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 64, 3L), new InMemoryTransformerCheckpointStore());
+				new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 1 << 16, 3L), new InMemoryTransformerCheckpointStore());
 		return new GraphLanguageModelService(store, java.util.Optional.of(engine));
 	}
 
@@ -434,7 +434,7 @@ public class GraphLanguageModelServiceTests {
 	}
 
 	private GraphLanguageModelService withTransformer(TransformerCheckpointStore checkpoints) {
-		TransformerEngine engine = new TransformerEngine(new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 64, 3L),
+		TransformerEngine engine = new TransformerEngine(new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 1 << 16, 3L),
 				checkpoints);
 		return new GraphLanguageModelService(store, java.util.Optional.of(engine));
 	}

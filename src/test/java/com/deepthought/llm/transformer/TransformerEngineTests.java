@@ -23,7 +23,7 @@ public class TransformerEngineTests {
 	private TransformerEngine engine;
 
 	static TransformerConfig small() {
-		return new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 64, 3L);
+		return new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 1 << 16, 3L);
 	}
 
 	@BeforeMethod
@@ -55,7 +55,8 @@ public class TransformerEngineTests {
 		assertEquals(result.getVocabSize(), 6);
 		assertEquals(result.getNewTokens(), 6);
 		assertTrue(result.getFinalLoss() < result.getInitialLoss());
-		assertEquals(result.getReplaySequences(), 1);
+		assertEquals(result.getReplayTokens(), 7, "the whole text is kept for rehearsal");
+		assertNull(result.getValidationLoss(), "too little text to hold any out");
 		assertTrue(engine.isReady());
 		assertEquals(store.saves(), 1);
 	}
@@ -112,18 +113,18 @@ public class TransformerEngineTests {
 	@Test
 	public void restoredReplayBufferShrinksToALoweredCapacity() {
 		StringBuilder text = new StringBuilder();
-		for (int i = 0; i < 400; i++) {
+		for (int i = 0; i < 8 * TransformerEngine.BLOCK_STRIDE; i++) {
 			text.append("w").append(i % 37).append(' ');
 		}
 		engine.learn(tokens(text.toString()), 1);
 		int saved = engine.replay().size();
-		assertTrue(saved > 4, "need more than 4 saved sequences, got " + saved);
+		assertTrue(saved > 4, "need more than 4 saved blocks, got " + saved);
 		java.util.Set<String> before = new java.util.HashSet<>();
 		for (int[] sequence : engine.replay()) {
 			before.add(Arrays.toString(sequence));
 		}
 
-		TransformerEngine smaller = new TransformerEngine(smallWithReplay(4), store);
+		TransformerEngine smaller = new TransformerEngine(smallWithReplay(4 * TransformerEngine.BLOCK_STRIDE), store);
 		assertTrue(smaller.isReady());
 		assertEquals(smaller.replay().size(), 4);
 		for (int[] sequence : smaller.replay()) {
@@ -137,6 +138,129 @@ public class TransformerEngineTests {
 		TransformerEngine same = new TransformerEngine(small(), store);
 		assertTrue(same.isReady());
 		assertEquals(same.replay().size(), saved);
+	}
+
+	// ---- replay blocks, held-out text and early stopping ----
+
+	/** {@code count} tokens drawn uniformly from {@code vocab} words: nothing to learn but the words. */
+	private static List<String> noise(int count, int vocab, long seed) {
+		java.util.Random random = new java.util.Random(seed);
+		List<String> words = new java.util.ArrayList<>(count);
+		for (int i = 0; i < count; i++) {
+			words.add("n" + random.nextInt(vocab));
+		}
+		return words;
+	}
+
+	@Test
+	public void replayKeepsTheWholeTextInOverlappingBlocks() {
+		List<String> text = noise(5 * TransformerEngine.BLOCK_STRIDE + 40, 30, 1);
+		engine.learn(text, 0);
+
+		List<int[]> blocks = engine.replay();
+		assertEquals(blocks.size(), 6);
+		int block_size = engine.model().blockSize();
+		for (int i = 0; i < blocks.size() - 1; i++) {
+			assertEquals(blocks.get(i).length, TransformerEngine.BLOCK_STRIDE + block_size,
+					"every window starting in a block must fit in it");
+			// the overlap repeats the next block's opening tokens
+			assertEquals(blocks.get(i)[TransformerEngine.BLOCK_STRIDE], blocks.get(i + 1)[0]);
+		}
+		int kept = 0;
+		for (int[] block : blocks) {
+			kept += Math.min(TransformerEngine.BLOCK_STRIDE, block.length);
+		}
+		assertEquals(kept, text.size(), "every token is kept once, not counting the overlaps");
+		assertTrue(engine.validation().isEmpty(), "a small corpus trains on everything");
+	}
+
+	/** Windows used to be suffixes of fixed cuts, half as long on average; now they are full length. */
+	@Test
+	public void trainingWindowsAreFullLengthFromAnyStart() {
+		engine.learn(noise(3 * TransformerEngine.BLOCK_STRIDE, 30, 4), 0);
+		int[] block = engine.replay().get(0);
+		int length = engine.model().blockSize() + 1;
+		java.util.Set<Integer> starts = new java.util.HashSet<>();
+		for (int i = 0; i < 5000; i++) {
+			int[] window = engine.randomWindow(block);
+			assertEquals(window.length, length);
+			for (int start = 0; start < TransformerEngine.BLOCK_STRIDE; start++) {
+				if (Arrays.equals(Arrays.copyOfRange(block, start, start + length), window)) {
+					starts.add(start);
+					break;
+				}
+			}
+		}
+		assertTrue(starts.size() > TransformerEngine.BLOCK_STRIDE * 9 / 10, "only " + starts.size() + " start positions");
+		assertTrue(starts.contains(0));
+	}
+
+	@Test
+	public void aLargeCorpusHoldsSomeTextOutAndCheckpointsIt() {
+		List<String> text = noise(160 * TransformerEngine.BLOCK_STRIDE, 30, 2);
+		engine.learn(text, 0);
+
+		int held = engine.validation().size();
+		assertTrue(held >= 3 && held <= TransformerEngine.VALIDATION_BLOCKS, "held out " + held);
+		assertEquals(engine.replay().size() + held, 160);
+		java.util.Set<String> trained = new java.util.HashSet<>();
+		for (int[] block : engine.replay()) {
+			trained.add(Arrays.toString(block));
+		}
+		for (int[] block : engine.validation()) {
+			assertFalse(trained.contains(Arrays.toString(block)), "held-out text must not be trained on");
+		}
+
+		TransformerEngine restarted = new TransformerEngine(small(), store);
+		assertFalse(restarted.isReady());  // nothing trained yet, but the checkpoint loads
+		assertEquals(restarted.validation().size(), held, "held-out blocks survive a restart");
+		assertEquals(restarted.replay().size(), engine.replay().size());
+	}
+
+	/**
+	 * On pure noise the model can only memorize, so held-out loss turns up early. Rehearsal must
+	 *  notice, stop, and end on its best weights instead of the overfit ones.
+	 */
+	@Test
+	public void rehearsalStopsEarlyAndKeepsItsBestWeights() {
+		engine.learn(noise(160 * TransformerEngine.BLOCK_STRIDE, 30, 3), 0);
+		engine.rehearse(400);  // past the untrained start, so the next round can only overfit
+		double before = engine.validationLoss();
+
+		TrainingResult result = engine.rehearse(TransformerEngine.MAX_STEPS);
+
+		assertTrue(result.isStoppedEarly(), "ran all " + result.getSteps() + " steps");
+		assertTrue(result.getSteps() < TransformerEngine.MAX_STEPS);
+		assertTrue(result.getValidationLoss() <= before + 1e-12,
+				"held-out loss rose from " + before + " to " + result.getValidationLoss());
+		assertEquals(engine.validationLoss(), result.getValidationLoss(), 1e-12,
+				"the model ends on the weights the result reports");
+	}
+
+	/** Checkpoints written before held-out text existed end after the replay buffer; they still load. */
+	@Test
+	public void checkpointsWithoutHeldOutTextStillLoad() throws Exception {
+		engine.learn(tokens("the quick brown fox jumps over the lazy dog ."), 20);
+		java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+		try (java.io.DataOutputStream out = new java.io.DataOutputStream(new java.util.zip.GZIPOutputStream(bytes))) {
+			out.writeInt(0x44545446);
+			engine.model().write(out);
+			out.writeLong(1);
+			out.writeInt(1);
+			int[] sequence = engine.replay().get(0);
+			out.writeInt(sequence.length);
+			for (int id : sequence) {
+				out.writeInt(id);
+			}
+		}
+		InMemoryTransformerCheckpointStore old = new InMemoryTransformerCheckpointStore();
+		old.save(TransformerEngine.MODEL_NAME, bytes.toByteArray());
+
+		TransformerEngine restored = new TransformerEngine(small(), old);
+		assertTrue(restored.isReady());
+		assertEquals(restored.replay().size(), 1);
+		assertTrue(restored.validation().isEmpty());
+		assertEquals(restored.rehearse(5).getSteps(), 5);
 	}
 
 	@Test
@@ -186,7 +310,7 @@ public class TransformerEngineTests {
 			assertEquals(after.get("three"), before.get("three"), 1e-4);
 		}
 		TrainingResult more = restarted.rehearse(5);
-		assertEquals(more.getReplaySequences(), 1, "replay buffer is checkpointed too");
+		assertEquals(more.getReplayTokens(), 6, "replay buffer is checkpointed too");
 	}
 
 	@Test

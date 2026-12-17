@@ -215,8 +215,11 @@ paths:
       tags: [Graph Language Model]
       summary: Keep training the transformer
       description: |
-        Runs more optimizer steps over the transformer's replay buffer (a uniform sample of
-        every text learned so far) without adding new text.
+        Runs up to `steps` more optimizer steps over the transformer's replay buffer (a
+        uniform sample of every text learned so far) without adding new text. Once enough text
+        has been learned to hold some out, it checks the held-out loss every 200 steps, stops
+        after three checks without improvement, and ends on the best weights it saw, so more
+        steps never make held-out text less likely.
       requestBody:
         required: true
         content:
@@ -469,7 +472,9 @@ components:
         new_tokens: { type: integer, example: 3 }
         parameters: { type: integer, format: int64, example: 167000 }
         trained_steps: { type: integer, format: int64, description: Lifetime optimizer steps., example: 1280 }
-        replay_sequences: { type: integer, example: 512 }
+        replay_tokens: { type: integer, description: Tokens of learned text kept for rehearsal., example: 131072 }
+        validation_loss: { type: number, format: double, description: "Full-softmax loss on held-out text with the weights the round ended on. /train-llm only, once text is held out.", example: 5.61 }
+        stopped_early: { type: boolean, description: True when /train-llm stopped before running every requested step because held-out loss had stopped improving., example: false }
         millis: { type: integer, format: int64, example: 850 }
 
     LearnLlmResult:

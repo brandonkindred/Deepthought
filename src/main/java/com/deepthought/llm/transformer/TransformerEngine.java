@@ -30,10 +30,20 @@ import com.deepthought.llm.LanguageModelEngine;
  *
  * <h3>Learning</h3>
  * Each learn call grows the vocabulary with the text's new tokens, cuts the text into
- *  {@code block_size + 1} token sequences and runs a bounded number of AdamW steps. Batches mix
- *  the new sequences with a replay buffer of earlier ones (reservoir-sampled, so it stays a
- *  uniform sample of everything learned), which keeps new text from overwriting old. The model
- *  and the replay buffer are checkpointed after every round.
+ *  overlapping blocks of {@link #BLOCK_STRIDE}{@code  + block_size} tokens and runs a bounded
+ *  number of AdamW steps. Every training window is a full {@code block_size + 1} tokens drawn
+ *  at a random offset of a block. Batches mix the new blocks with a replay buffer of earlier
+ *  ones (reservoir-sampled up to {@code replay_tokens}, so it stays a uniform sample of
+ *  everything learned), which keeps new text from overwriting old.
+ *
+ * <h3>Validation</h3>
+ * Once the replay buffer holds {@link #VALIDATION_AFTER} blocks, one new block in
+ *  {@link #VALIDATION_SHARE} is held out instead of trained on, up to
+ *  {@link #VALIDATION_BLOCKS}. {@link #rehearse} measures the full-softmax loss on them every
+ *  {@link #VALIDATION_INTERVAL} steps, keeps the best weights, stops once
+ *  {@link #VALIDATION_PATIENCE} checks in a row fail to improve, and ends on the best weights,
+ *  so extra rehearsal can't make held-out text less likely. The model, the replay buffer and
+ *  the held-out blocks are checkpointed after every round.
  *
  * <h3>Concurrency</h3>
  * Training takes the write lock; a decoding session holds the read lock until it is closed, so
@@ -49,7 +59,22 @@ public class TransformerEngine implements LanguageModelEngine {
 	public static final int MAX_AUTO_STEPS = 256;
 	public static final int ATTENTION_TOP = 5;
 	private static final int CHECKPOINT_MAGIC = 0x44545446; // "DTTF"
+	/** Marks the held-out section appended to the checkpoint; older checkpoints end before it. */
+	private static final int VALIDATION_MAGIC = 0x44545456; // "DTTV"
 	private static final double NEW_TEXT_SHARE = 0.75;
+
+	/** Window start positions per block; a block also carries the next {@code block_size} tokens. */
+	static final int BLOCK_STRIDE = 256;
+	/** Replay blocks needed before any text is held out, so a small corpus trains on everything. */
+	static final int VALIDATION_AFTER = 16;
+	/** One block in this many is held out once validation has started. */
+	static final int VALIDATION_SHARE = 16;
+	/** Held-out blocks kept (a reservoir, like the replay buffer). */
+	static final int VALIDATION_BLOCKS = 32;
+	/** Rehearsal steps between validation checks. */
+	static final int VALIDATION_INTERVAL = 200;
+	/** Validation checks in a row without improvement before rehearsal stops. */
+	static final int VALIDATION_PATIENCE = 3;
 
 	private final TransformerConfig config;
 	private final TransformerCheckpointStore store;
@@ -61,6 +86,8 @@ public class TransformerEngine implements LanguageModelEngine {
 	private TransformerModel model;
 	private final List<int[]> replay = new ArrayList<>();
 	private long replay_seen = 0;
+	private final List<int[]> validation = new ArrayList<>();
+	private long validation_seen = 0;
 
 	public TransformerEngine(TransformerConfig config, TransformerCheckpointStore store) {
 		this.config = config;
@@ -108,13 +135,21 @@ public class TransformerEngine implements LanguageModelEngine {
 				model = new TransformerModel(config);
 			}
 			int new_tokens = model.addTokens(new LinkedHashSet<>(tokens));
-			List<int[]> sequences = sequences(encode(tokens));
-			for (int[] sequence : sequences) {
-				remember(sequence);
+			int[] ids = encode(tokens);
+			List<int[]> fresh = new ArrayList<>();
+			for (int[] block : blocks(ids)) {
+				if (holdOut()) {
+					keep(validation, block, ++validation_seen, VALIDATION_BLOCKS);
+				} else {
+					fresh.add(block);
+					keep(replay, block, ++replay_seen, replayBlocks());
+				}
 			}
+			// 16 steps per block_size new tokens, as when the budget counted fixed sequences
+			int windows = Math.max(0, ids.length - 1 + model.blockSize() - 1) / model.blockSize();
 			int budget = steps != null ? steps
-					: Math.max(MIN_AUTO_STEPS, Math.min(MAX_AUTO_STEPS, 16 * sequences.size()));
-			TrainingResult result = train(sequences, budget, new_tokens, started);
+					: Math.max(MIN_AUTO_STEPS, Math.min(MAX_AUTO_STEPS, 16 * windows));
+			TrainingResult result = train(fresh, budget, new_tokens, started, false);
 			save();
 			return result;
 		} finally {
@@ -122,7 +157,11 @@ public class TransformerEngine implements LanguageModelEngine {
 		}
 	}
 
-	/** Runs {@code steps} more optimizer steps over the replay buffer alone. */
+	/**
+	 * Runs up to {@code steps} more optimizer steps over the replay buffer alone. With held-out
+	 *  text, stops early once its loss stops improving and ends on the best weights seen, which
+	 *  may be the ones it started with.
+	 */
 	public TrainingResult rehearse(int steps) {
 		if (steps < 1 || steps > MAX_STEPS) {
 			throw new IllegalArgumentException("steps must be between 1 and " + MAX_STEPS);
@@ -134,7 +173,7 @@ public class TransformerEngine implements LanguageModelEngine {
 			if (model == null || replay.isEmpty()) {
 				throw new IllegalStateException("the transformer has nothing to rehearse; call /learn-llm first");
 			}
-			TrainingResult result = train(Collections.<int[]>emptyList(), steps, 0, started);
+			TrainingResult result = train(Collections.<int[]>emptyList(), steps, 0, started, true);
 			save();
 			return result;
 		} finally {
@@ -153,9 +192,15 @@ public class TransformerEngine implements LanguageModelEngine {
 		}
 	}
 
-	private TrainingResult train(List<int[]> fresh, int steps, int new_tokens, long started) {
+	private TrainingResult train(List<int[]> fresh, int steps, int new_tokens, long started, boolean validate) {
 		Double first = null;
 		Double last = null;
+		int ran = 0;
+		boolean stopped_early = false;
+		List<int[]> held_out = validate ? validationWindows() : Collections.<int[]>emptyList();
+		Double best = held_out.isEmpty() ? null : model.exactLoss(held_out);
+		double[][] best_weights = best == null ? null : model.copyWeights();
+		int since_best = 0;
 		if (!fresh.isEmpty() || !replay.isEmpty()) {
 			for (int s = 0; s < steps; s++) {
 				List<int[]> batch = new ArrayList<>(config.getBatchSize());
@@ -176,25 +221,84 @@ public class TransformerEngine implements LanguageModelEngine {
 					first = loss;
 				}
 				last = loss;
+				ran++;
+				if (best != null && ran % VALIDATION_INTERVAL == 0) {
+					double held = model.exactLoss(held_out);
+					if (held < best) {
+						best = held;
+						best_weights = model.copyWeights();
+						since_best = 0;
+					} else if (++since_best >= VALIDATION_PATIENCE) {
+						stopped_early = s < steps - 1;
+						break;
+					}
+				}
 			}
 		}
-		int ran = first == null ? 0 : steps;
+		if (best_weights != null) {
+			// the last stretch (after the last check, or a worse run since the best) is discarded
+			double held = model.exactLoss(held_out);
+			if (held < best) {
+				best = held;
+			} else {
+				model.setWeights(best_weights);
+			}
+		}
 		long millis = System.currentTimeMillis() - started;
-		log.debug("transformer trained {} steps in {} ms, loss {} -> {}", ran, millis, first, last);
+		log.debug("transformer trained {} steps in {} ms, loss {} -> {}, held-out {}{}", ran, millis, first, last, best,
+				stopped_early ? " (stopped early)" : "");
 		return new TrainingResult(ran, first, last, model.vocabSize(), new_tokens, model.parameterCount(),
-				model.trainedSteps(), replay.size(), millis);
+				model.trainedSteps(), replayTokens(), best, stopped_early, millis);
 	}
 
 	/**
-	 * A suffix of {@code sequence} starting at a random position. Positions are absolute, and a
-	 *  prompt always starts at position 0, so each phrase must also be seen at the start of the
-	 *  context: training only on whole sequences would teach "the dog" only at the position it
-	 *  happened to occupy, and a prompt starting with it would be continued as if it were the
-	 *  text's opening words.
+	 * A window of up to {@code block_size + 1} tokens starting at a random one of the block's
+	 *  first {@link #BLOCK_STRIDE} positions. Positions are absolute and a prompt always starts
+	 *  at position 0, so every phrase must also be seen at the start of the context: training
+	 *  only on windows that start where the text was cut would teach "the dog" only at the
+	 *  position it happened to occupy. Blocks overlap by {@code block_size} tokens, so the
+	 *  window is full length everywhere but at the end of the text.
 	 */
-	private int[] randomWindow(int[] sequence) {
-		int start = random.nextInt(sequence.length - 1);
-		return start == 0 ? sequence : java.util.Arrays.copyOfRange(sequence, start, sequence.length);
+	int[] randomWindow(int[] block) {
+		int start = random.nextInt(Math.max(1, Math.min(BLOCK_STRIDE, block.length - 1)));
+		int end = Math.min(block.length, start + model.blockSize() + 1);
+		return start == 0 && end == block.length ? block : java.util.Arrays.copyOfRange(block, start, end);
+	}
+
+	/**
+	 * Fixed windows over the held-out blocks: two per block, at its start and half way, so the
+	 *  same text is measured at every check.
+	 */
+	private List<int[]> validationWindows() {
+		List<int[]> windows = new ArrayList<>();
+		int length = model.blockSize() + 1;
+		for (int[] block : validation) {
+			for (int start : new int[] { 0, Math.min(BLOCK_STRIDE, block.length) / 2 }) {
+				int end = Math.min(block.length, start + length);
+				if (end - start >= 2) {
+					windows.add(java.util.Arrays.copyOfRange(block, start, end));
+				}
+			}
+		}
+		return windows;
+	}
+
+	/** Whether the next new block is held out for validation instead of trained on. */
+	private boolean holdOut() {
+		return replayBlocks() > 0 && replay.size() >= VALIDATION_AFTER && random.nextInt(VALIDATION_SHARE) == 0;
+	}
+
+	private int replayBlocks() {
+		int tokens = config.getReplayTokens();
+		return tokens == 0 ? 0 : Math.max(1, tokens / BLOCK_STRIDE);
+	}
+
+	private int replayTokens() {
+		int total = 0;
+		for (int[] block : replay) {
+			total += Math.min(BLOCK_STRIDE, block.length);
+		}
+		return total;
 	}
 
 	private int[] encode(List<String> tokens) {
@@ -210,32 +314,33 @@ public class TransformerEngine implements LanguageModelEngine {
 	}
 
 	/**
-	 * Cuts {@code ids} into sequences of {@code block_size + 1}, each starting where the last
-	 *  one's final prediction ended, so every adjacent pair is a training target exactly once.
+	 * Cuts {@code ids} into blocks starting every {@link #BLOCK_STRIDE} tokens, each running
+	 *  {@code block_size} tokens past the next block's start so that a window may start at any
+	 *  of its own positions and still be full length.
 	 */
-	private List<int[]> sequences(int[] ids) {
-		List<int[]> sequences = new ArrayList<>();
-		int length = model.blockSize() + 1;
-		for (int start = 0; start + 1 < ids.length; start += length - 1) {
-			int end = Math.min(ids.length, start + length);
-			sequences.add(java.util.Arrays.copyOfRange(ids, start, end));
+	private List<int[]> blocks(int[] ids) {
+		List<int[]> blocks = new ArrayList<>();
+		for (int start = 0; start + 1 < ids.length; start += BLOCK_STRIDE) {
+			int end = Math.min(ids.length, start + BLOCK_STRIDE + model.blockSize());
+			blocks.add(java.util.Arrays.copyOfRange(ids, start, end));
 		}
-		return sequences;
+		return blocks;
 	}
 
-	/** Reservoir sampling: after {@code k} sequences, each is retained with equal probability. */
-	private void remember(int[] sequence) {
-		int capacity = config.getReplayCapacity();
+	/**
+	 * Reservoir sampling: once {@code seen} blocks have been offered, each is retained with
+	 *  probability {@code capacity / seen}.
+	 */
+	private void keep(List<int[]> reservoir, int[] block, long seen, int capacity) {
 		if (capacity == 0) {
 			return;
 		}
-		replay_seen++;
-		if (replay.size() < capacity) {
-			replay.add(sequence);
+		if (reservoir.size() < capacity) {
+			reservoir.add(block);
 		} else {
-			long slot = (long) (random.nextDouble() * replay_seen);
+			long slot = (long) (random.nextDouble() * seen);
 			if (slot < capacity) {
-				replay.set((int) slot, sequence);
+				reservoir.set((int) slot, block);
 			}
 		}
 	}
@@ -439,6 +544,8 @@ public class TransformerEngine implements LanguageModelEngine {
 				model = null;
 				replay.clear();
 				replay_seen = 0;
+				validation.clear();
+				validation_seen = 0;
 				throw new TransformerUnavailableException("could not read the transformer checkpoint", e);
 			}
 			log.info("loaded transformer checkpoint: {} tokens, {} parameters, {} steps",
@@ -461,13 +568,10 @@ public class TransformerEngine implements LanguageModelEngine {
 			out.writeInt(CHECKPOINT_MAGIC);
 			model.write(out);
 			out.writeLong(replay_seen);
-			out.writeInt(replay.size());
-			for (int[] sequence : replay) {
-				out.writeInt(sequence.length);
-				for (int id : sequence) {
-					out.writeInt(id);
-				}
-			}
+			writeBlocks(out, replay);
+			out.writeInt(VALIDATION_MAGIC);
+			out.writeLong(validation_seen);
+			writeBlocks(out, validation);
 		}
 		return bytes.toByteArray();
 	}
@@ -479,19 +583,29 @@ public class TransformerEngine implements LanguageModelEngine {
 			}
 			TransformerModel restored = TransformerModel.read(in, config);
 			long seen = in.readLong();
-			int count = in.readInt();
-			List<int[]> sequences = new ArrayList<>(count);
-			for (int i = 0; i < count; i++) {
-				int[] sequence = new int[in.readInt()];
-				for (int j = 0; j < sequence.length; j++) {
-					sequence[j] = in.readInt();
-				}
-				sequences.add(sequence);
+			List<int[]> blocks = readBlocks(in);
+			// checkpoints written before held-out text existed end here
+			long held_seen = 0;
+			List<int[]> held = new ArrayList<>();
+			int marker;
+			try {
+				marker = in.readInt();
+			} catch (java.io.EOFException e) {
+				marker = 0;
+			}
+			if (marker == VALIDATION_MAGIC) {
+				held_seen = in.readLong();
+				held = readBlocks(in);
+			} else if (marker != 0) {
+				throw new IOException("unexpected data after the replay buffer");
 			}
 			model = restored;
 			replay.clear();
-			replay.addAll(sequences);
+			replay.addAll(blocks);
 			replay_seen = seen;
+			validation.clear();
+			validation.addAll(held);
+			validation_seen = held_seen;
 			fitReplayToCapacity();
 		}
 	}
@@ -503,7 +617,7 @@ public class TransformerEngine implements LanguageModelEngine {
 	 *  sample is still a uniform sample of everything seen.
 	 */
 	private void fitReplayToCapacity() {
-		int capacity = config.getReplayCapacity();
+		int capacity = replayBlocks();
 		if (replay.size() <= capacity) {
 			return;
 		}
@@ -511,8 +625,49 @@ public class TransformerEngine implements LanguageModelEngine {
 		replay.subList(capacity, replay.size()).clear();
 	}
 
-	/** Sequences in the replay buffer, for tests in this package. */
+	/** Blocks in the replay buffer, for tests in this package. */
 	List<int[]> replay() {
 		return Collections.unmodifiableList(replay);
+	}
+
+	/** Full-softmax loss on the held-out windows, or {@code null} with none; for tests in this package. */
+	Double validationLoss() {
+		List<int[]> windows = validationWindows();
+		return windows.isEmpty() ? null : model.exactLoss(windows);
+	}
+
+	/** Held-out blocks, for tests in this package. */
+	List<int[]> validation() {
+		return Collections.unmodifiableList(validation);
+	}
+
+	private static void writeBlocks(DataOutputStream out, List<int[]> blocks) throws IOException {
+		out.writeInt(blocks.size());
+		for (int[] block : blocks) {
+			out.writeInt(block.length);
+			for (int id : block) {
+				out.writeInt(id);
+			}
+		}
+	}
+
+	private List<int[]> readBlocks(DataInputStream in) throws IOException {
+		int count = in.readInt();
+		if (count < 0 || count > 10_000_000) {
+			throw new IOException("checkpoint block count " + count + " is out of range");
+		}
+		List<int[]> blocks = new ArrayList<>(Math.min(count, 1 << 16));
+		for (int i = 0; i < count; i++) {
+			int length = in.readInt();
+			if (length < 0 || length > 1 << 20) {
+				throw new IOException("checkpoint block length " + length + " is out of range");
+			}
+			int[] block = new int[length];
+			for (int j = 0; j < length; j++) {
+				block[j] = in.readInt();
+			}
+			blocks.add(block);
+		}
+		return blocks;
 	}
 }

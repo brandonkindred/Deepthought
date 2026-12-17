@@ -663,6 +663,29 @@ public final class TransformerModel {
 		return params;
 	}
 
+	/** Copy of every weight, for {@link #setWeights}; the vocabulary must not grow in between. */
+	double[][] copyWeights() {
+		double[][] copy = new double[params.size()][];
+		for (int i = 0; i < params.size(); i++) {
+			copy[i] = params.get(i).w.clone();
+		}
+		return copy;
+	}
+
+	/**
+	 * Puts back weights saved by {@link #copyWeights}. Adam's moment estimates are kept: they
+	 *  describe recent gradients, which stay a reasonable guide near the restored point.
+	 */
+	void setWeights(double[][] weights) {
+		for (int i = 0; i < params.size(); i++) {
+			double[] w = params.get(i).w;
+			if (weights[i].length != w.length) {
+				throw new IllegalStateException("weights were copied before the vocabulary grew");
+			}
+			System.arraycopy(weights[i], 0, w, 0, w.length);
+		}
+	}
+
 	private void clipGradients() {
 		double norm = 0.0;
 		for (Param p : params) {
