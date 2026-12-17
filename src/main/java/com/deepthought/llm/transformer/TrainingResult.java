@@ -16,11 +16,14 @@ public final class TrainingResult {
 	private final int new_tokens;
 	private final long parameters;
 	private final long trained_steps;
-	private final int replay_sequences;
+	private final int replay_tokens;
+	private final Double validation_loss;
+	private final boolean stopped_early;
 	private final long millis;
 
 	public TrainingResult(int steps, Double initial_loss, Double final_loss, int vocab_size, int new_tokens,
-			long parameters, long trained_steps, int replay_sequences, long millis) {
+			long parameters, long trained_steps, int replay_tokens, Double validation_loss, boolean stopped_early,
+			long millis) {
 		this.steps = steps;
 		this.initial_loss = initial_loss;
 		this.final_loss = final_loss;
@@ -28,7 +31,9 @@ public final class TrainingResult {
 		this.new_tokens = new_tokens;
 		this.parameters = parameters;
 		this.trained_steps = trained_steps;
-		this.replay_sequences = replay_sequences;
+		this.replay_tokens = replay_tokens;
+		this.validation_loss = validation_loss;
+		this.stopped_early = stopped_early;
 		this.millis = millis;
 	}
 
@@ -60,9 +65,19 @@ public final class TrainingResult {
 	@JsonProperty("trained_steps")
 	public long getTrainedSteps() { return trained_steps; }
 
-	@Schema(description = "Sequences kept for rehearsal, so new text doesn't erase old", example = "512")
-	@JsonProperty("replay_sequences")
-	public int getReplaySequences() { return replay_sequences; }
+	@Schema(description = "Tokens of learned text kept for rehearsal, so new text doesn't erase old", example = "131072")
+	@JsonProperty("replay_tokens")
+	public int getReplayTokens() { return replay_tokens; }
+
+	@Schema(description = "Full-softmax loss on held-out text with the weights the round ended on (nats per token); "
+			+ "only /train-llm measures it, once enough text has been learned to hold some out", example = "5.61")
+	@JsonProperty("validation_loss")
+	public Double getValidationLoss() { return validation_loss; }
+
+	@Schema(description = "True when /train-llm stopped before running every requested step because held-out loss "
+			+ "had stopped improving", example = "false")
+	@JsonProperty("stopped_early")
+	public boolean isStoppedEarly() { return stopped_early; }
 
 	@Schema(description = "Wall-clock training time", example = "850")
 	@JsonProperty("millis")

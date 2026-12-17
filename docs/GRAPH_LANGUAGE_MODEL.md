@@ -96,7 +96,7 @@ size. `include_candidates=true` returns the top 5 choices per step for inspectio
 | learning rate (AdamW) | 0.003 | `deepthought.transformer.learning-rate` |
 | batch | 8 sequences | `deepthought.transformer.batch-size` |
 | vocabulary cap | 50,000 | `deepthought.transformer.max-vocab` |
-| replay buffer | 1,024 sequences | `deepthought.transformer.replay-capacity` |
+| replay buffer | 1,048,576 tokens | `deepthought.transformer.replay-tokens` |
 | compute threads | one per core (`0`) | `deepthought.transformer.threads` |
 | KV-cache slide | `block_size / 4` (`0`) | `deepthought.transformer.cache-slide` |
 | sampled-softmax negatives | 1,024 (`0` = full softmax) | `deepthought.transformer.sampled-softmax` |
@@ -124,20 +124,49 @@ stored in its checkpoint and ordered by first appearance. It doesn't reuse the g
 `/learn-llm` trains the transformer first and commits the graph learn after. If training or
 the checkpoint save fails, the request fails before the graph has changed, so a retry can't
 count the same edges twice. (If the graph commit is what fails, a retry only trains the
-transformer on that text once more.) Training cuts the token stream into
-`block_size + 1` sequences and runs `transformer_steps` AdamW steps. When the field is
-omitted, the budget is 16 per sequence, clamped to 32–256. Each batch draws about 75% from
-the new text and 25% from the replay buffer. The buffer is a reservoir sample, so it stays a
-uniform sample of everything ever learned, and that keeps new text from erasing old.
+transformer on that text once more.) Training cuts the token stream into blocks that start
+every 256 tokens (or every `4 × block_size`, for contexts over 64) and run `block_size` tokens
+into the next one, then runs
+`transformer_steps` AdamW steps. When the field is omitted, the budget is 16 steps per
+`block_size` new tokens, clamped to 32–256. Each batch draws about 75% from the new text and
+25% from the replay buffer.
 
-Every training sequence is cut at a random starting point. Positions are absolute and a
-prompt always starts at position 0, so without this a phrase from the middle of a text
-(`"the dog"`) would only ever be seen at its original position. A prompt starting with it
-would then be continued as if it were the text's opening words.
-`aPhraseFromMidTextIsContinuedFromThePromptStart` fails without the random cut.
+The replay buffer keeps up to `replay-tokens` of learned text: about a million by default,
+which is about 4.7 MB in memory and 1.7 MB in the gzipped checkpoint (1.6 bytes per token).
+The budget counts tokens kept, not blocks, so a corpus posted one sentence at a time fills it
+as fully as one posted in large requests. Once more text than that has been learned, each new
+block is admitted with probability budget ÷ tokens seen and evicts random blocks until it
+fits. The buffer stays a near-uniform sample of everything ever learned, which keeps new text
+from erasing old. It used to hold 1,024 sequences of 33 tokens, about 34k tokens. On Tiny
+Shakespeare (226k training tokens) that was a seventh of the text, and rehearsal memorized
+that seventh: held-out perplexity went from 581 to 1,914 over 14k `/train-llm` steps.
 
-`/train-llm {"steps": n}` runs more steps over the replay buffer alone, for when replies
-still read undertrained. The model and the buffer are checkpointed after every round.
+Every training window is `block_size + 1` tokens starting at a random one of its block's
+first 256 positions; the overlap keeps it full length everywhere but at the end of the text.
+Positions are absolute and a prompt always starts at position 0, so without the random start
+a phrase from the middle of a text (`"the dog"`) would only ever be seen at its original
+position, and a prompt starting with it would be continued as if it were the text's opening
+words (`aPhraseFromMidTextIsContinuedFromThePromptStart`). Windows used to be random suffixes
+of fixed 33-token cuts, 17 tokens on average, so each step now sees about twice the text.
+
+`/train-llm {"steps": n}` runs up to `n` more steps over the replay buffer alone, for when
+replies still read undertrained.
+
+**Held-out text and early stopping.** Once the replay buffer holds 16 blocks (16 texts, or
+about 4k tokens of long text), one new block in 16 is held out instead of trained on; a small
+corpus trains on everything. `/train-llm` measures the full-softmax loss on
+fixed windows of held-out text before it starts and every 200 steps. Only the part of a block
+that no other block repeats is held out: all of a short text posted on its own, or a long
+text's block minus the `block_size` tokens it shares with each neighbour. So no held-out target
+is ever a training target, and text posted a sentence at a time is validated too. The held-out
+set is a 32-piece reservoir; a piece that loses its place is trained on rather than dropped.
+Each piece gets a window at its start, and one at its end when two fit without overlapping.
+`/train-llm` keeps the best weights, stops once three checks in a row fail to improve (`stopped_early: true`), and ends on
+the best weights, which can be the ones it started with, so more rehearsal never makes
+held-out text less likely. The response's `validation_loss` is that loss for the weights it
+ended on. `/learn-llm` doesn't stop early: new text should be learned even if it moves the
+held-out loss. The model, the replay buffer and the held-out blocks are checkpointed after
+every round.
 
 ### Persistence
 
@@ -146,7 +175,8 @@ still read undertrained. The model and the buffer are checkpointed after every r
 ```
 
 `checkpoint` is a Base64 string of a gzipped binary. It holds the shape, vocabulary, weights
-(as 32-bit floats) and the replay buffer. Adam's moment estimates aren't saved, so a
+(as 32-bit floats), the replay buffer and the held-out blocks. Checkpoints from before
+held-out text existed load with none. Adam's moment estimates aren't saved, so a
 reloaded model re-warms its optimizer over a few steps. The checkpoint is loaded lazily on
 first use, so the application still starts while Neo4j is down. If it can't be loaded (the
 store is unreachable, or the bytes aren't a checkpoint this version reads), nothing is
@@ -285,6 +315,31 @@ chat is 200 tokens with repetition penalty 1.3, train is a 30-step `/train-llm` 
 
 Decoding gains above 16k words come from the parallel layer; below that they come from the
 plumbing and the fused kernel. The VM is noisy, so read differences under about 20% as noise.
+
+### Benchmark: Tiny Shakespeare
+
+All of Shakespeare's plays (1.1 MB), split 90/10 at a line break: 226k training tokens, a
+12,132-word vocabulary (5,773 words seen once). Validation words missing from training (4.7%)
+are dropped, and every model predicts the same 12,800 positions with 1–32 tokens of context.
+Default model, 4-core VM, one run each.
+
+| model | perplexity | top-1 | top-5 |
+|---|---:|---:|---:|
+| unigram | 419 | 9.2% | 22.5% |
+| bigram (0.8 interpolated with unigram) | 215 | 16.6% | 32.6% |
+| graph engine (0.9, with unigram 0.1 so unseen words aren't impossible) | 219 | 14.7% | 32.6% |
+| **before:** corpus posted in 11 `/learn-llm` requests | 581 | 9.0% | 20.3% |
+| **before:** then 10 min of `/train-llm` | 1,914 | 7.4% | 17.6% |
+| **after:** corpus posted in 11 `/learn-llm` requests | 540 | 11.5% | 23.5% |
+| **after:** then 10 min of `/train-llm` (24 requests, every one stopped early) | 246 | 15.4% | 32.5% |
+
+Before, the 1,024-sequence replay buffer held a seventh of the text and rehearsal memorized
+it. After, the buffer holds all of it, and early stopping keeps each `/train-llm` request from
+ending worse than it began. Held-out loss stopped improving after about 10k rehearsal steps;
+from then on each `/train-llm` request ran the minimum 600 steps (about 20 s) to confirm it and
+returned the weights unchanged. The transformer now reaches a bigram model's accuracy, though
+not its perplexity; at this size (0.9M parameters, a word-level vocabulary half made of words
+seen once) that is about what the data supports. Generation runs at about 1 ms per token.
 
 ## Concurrency and transactions
 

@@ -87,7 +87,7 @@ src/main/java/
     │   ├── ContextEdge.java, EdgeUpdate.java, *Result.java
     │   └── transformer/              # Pure-Java decoder-only transformer engine
     │       ├── TransformerModel.java # Forward/backward/AdamW, KV-cached decoding, sampled softmax, parallel output layer, elastic vocabulary, serialization
-    │       ├── TransformerEngine.java# Training, replay buffer, locking, checkpointing
+    │       ├── TransformerEngine.java# Training, replay blocks, held-out early stopping, locking, checkpointing
     │       ├── TransformerConfig.java
     │       ├── TransformerCheckpointStore.java (+ Neo4j / InMemory impls)
     │       └── TrainingResult.java
@@ -199,7 +199,7 @@ but kept explicit).
 | POST | `/rl/train` | Train on labeled JSON data |
 | POST | `/learn-llm` | Learn raw text into `PRECEDES` edges and train the transformer (JSON `{text, window, transformer_steps}`) |
 | POST | `/chat-llm` | Continue a prompt with the transformer or graph engine (JSON `{prompt, engine, ...}`) |
-| POST | `/train-llm` | More transformer steps over its replay buffer (JSON `{steps}`) |
+| POST | `/train-llm` | More transformer steps over its replay buffer, stopping early on held-out loss (JSON `{steps}`) |
 | GET | `/vector-llm` | A token's elastic vector, sparse or dense |
 
 ## Configuration
