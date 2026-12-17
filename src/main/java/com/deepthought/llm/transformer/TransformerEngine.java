@@ -706,11 +706,19 @@ public class TransformerEngine implements LanguageModelEngine {
 	/**
 	 * Shrinks a restored replay buffer to the configured token budget, which may have been
 	 *  lowered since the checkpoint was saved, by evicting random blocks; a random subsample of
-	 *  a near-uniform sample is still near-uniform.
+	 *  a near-uniform sample is still near-uniform. Like {@link #remember}, it keeps a lone block
+	 *  that is larger than the whole budget.
 	 */
 	private void fitReplayToCapacity() {
 		int budget = config.getReplayTokens();
-		while (!replay.isEmpty() && replay_kept > budget) {
+		if (budget == 0) {
+			replay.clear();
+			replay_kept = 0;
+			return;
+		}
+		// as in remember(): one block may exceed a budget smaller than a block, rather than
+		//  leaving nothing to rehearse
+		while (replay.size() > 1 && replay_kept > budget) {
 			evictRandomBlock();
 		}
 	}

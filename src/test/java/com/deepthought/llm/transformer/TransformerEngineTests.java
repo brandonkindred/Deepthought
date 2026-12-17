@@ -316,6 +316,22 @@ public class TransformerEngineTests {
 				"held-out pieces past the cap go back to training");
 	}
 
+	/**
+	 * A budget smaller than one block still keeps a single block, so there's something to
+	 *  rehearse. A restart with the same budget must keep it too.
+	 */
+	@Test
+	public void aBudgetSmallerThanABlockSurvivesARestart() {
+		TransformerEngine tiny = new TransformerEngine(smallWithReplay(128), store);
+		tiny.learn(noise(3 * TransformerEngine.BLOCK_STRIDE, 30, 7), 5);
+		assertEquals(tiny.replay().size(), 1);
+
+		TransformerEngine restarted = new TransformerEngine(smallWithReplay(128), store);
+		assertTrue(restarted.isReady());
+		assertEquals(restarted.replay().size(), 1, "the lone oversized block is kept on restore");
+		assertEquals(restarted.rehearse(5).getSteps(), 5);
+	}
+
 	/** Once the budget is full, what is kept stays an even mix of early and late text. */
 	@Test
 	public void aFullBudgetKeepsAnEvenSampleOfEverythingLearned() {
