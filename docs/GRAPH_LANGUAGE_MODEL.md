@@ -325,13 +325,15 @@ Default model, 4-core VM, one run each.
 | **before:** corpus posted in 11 `/learn-llm` requests | 581 | 9.0% | 20.3% |
 | **before:** then 10 min of `/train-llm` | 1,914 | 7.4% | 17.6% |
 | **after:** corpus posted in 11 `/learn-llm` requests | 540 | 11.5% | 23.5% |
-| **after:** then 10 min of `/train-llm` (14 requests, every one stopped early) | 220 | 15.3% | 32.7% |
+| **after:** then 10 min of `/train-llm` (24 requests, every one stopped early) | 246 | 15.4% | 32.5% |
 
 Before, the 1,024-sequence replay buffer held a seventh of the text and rehearsal memorized
 it. After, the buffer holds all of it, and early stopping keeps each `/train-llm` request from
-ending worse than it began. The transformer now matches a bigram model; at this size (0.9M
-parameters, a word-level vocabulary half made of words seen once) that is about what the data
-supports. Generation runs at about 1 ms per token.
+ending worse than it began. Held-out loss stopped improving after about 10k rehearsal steps;
+from then on each `/train-llm` request ran the minimum 600 steps (about 20 s) to confirm it and
+returned the weights unchanged. The transformer now reaches a bigram model's accuracy, though
+not its perplexity; at this size (0.9M parameters, a word-level vocabulary half made of words
+seen once) that is about what the data supports. Generation runs at about 1 ms per token.
 
 ## Concurrency and transactions
 
