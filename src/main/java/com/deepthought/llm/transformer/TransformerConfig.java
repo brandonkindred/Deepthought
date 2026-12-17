@@ -8,7 +8,7 @@ package com.deepthought.llm.transformer;
  */
 public final class TransformerConfig {
 
-	/** About a million tokens (4 MB in memory, roughly 2 MB more in the gzipped checkpoint). */
+	/** About a million tokens: 4.7 MB in memory, 1.7 MB in the gzipped checkpoint when full. */
 	public static final int DEFAULT_REPLAY_TOKENS = 1 << 20;
 
 	private final int d_model;

@@ -131,7 +131,7 @@ every 256 tokens and run `block_size` tokens into the next one, then runs
 25% from the replay buffer.
 
 The replay buffer keeps up to `replay-tokens` of learned text (about a million by default:
-roughly 4.5 MB in memory and a few MB more in the checkpoint). It is a reservoir sample of
+about 4.7 MB in memory and 1.7 MB in the gzipped checkpoint, at 1.6 bytes per token). It is a reservoir sample of
 blocks, so once more text than that has been learned it stays a uniform sample of everything
 ever learned, and that keeps new text from erasing old. It used to hold 1,024 sequences of 33
 tokens, about 34k tokens. On Tiny Shakespeare (226k training tokens) that was a seventh of the
@@ -307,6 +307,29 @@ chat is 200 tokens with repetition penalty 1.3, train is a 30-step `/train-llm` 
 
 Decoding gains above 16k words come from the parallel layer; below that they come from the
 plumbing and the fused kernel. The VM is noisy, so read differences under about 20% as noise.
+
+### Benchmark: Tiny Shakespeare
+
+All of Shakespeare's plays (1.1 MB), split 90/10 at a line break: 226k training tokens, a
+12,132-word vocabulary (5,773 words seen once). Validation words missing from training (4.7%)
+are dropped, and every model predicts the same 12,800 positions with 1–32 tokens of context.
+Default model, 4-core VM, one run each.
+
+| model | perplexity | top-1 | top-5 |
+|---|---:|---:|---:|
+| unigram | 419 | 9.2% | 22.5% |
+| bigram (0.8 interpolated with unigram) | 215 | 16.6% | 32.6% |
+| graph engine (0.9, with unigram 0.1 so unseen words aren't impossible) | 219 | 14.7% | 32.6% |
+| **before:** corpus posted in 11 `/learn-llm` requests | 581 | 9.0% | 20.3% |
+| **before:** then 10 min of `/train-llm` | 1,914 | 7.4% | 17.6% |
+| **after:** corpus posted in 11 `/learn-llm` requests | 540 | 11.5% | 23.5% |
+| **after:** then 10 min of `/train-llm` (14 requests, every one stopped early) | 220 | 15.3% | 32.7% |
+
+Before, the 1,024-sequence replay buffer held a seventh of the text and rehearsal memorized
+it. After, the buffer holds all of it, and early stopping keeps each `/train-llm` request from
+ending worse than it began. The transformer now matches a bigram model; at this size (0.9M
+parameters, a word-level vocabulary half made of words seen once) that is about what the data
+supports. Generation runs at about 1 ms per token.
 
 ## Concurrency and transactions
 
