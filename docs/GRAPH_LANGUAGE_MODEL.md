@@ -131,13 +131,15 @@ into the next one, then runs
 `block_size` new tokens, clamped to 32–256. Each batch draws about 75% from the new text and
 25% from the replay buffer.
 
-The replay buffer keeps up to `replay-tokens` of learned text (about a million by default:
-about 4.7 MB in memory and 1.7 MB in the gzipped checkpoint, at 1.6 bytes per token). It is a reservoir sample of
-blocks, so once more text than that has been learned it stays a uniform sample of everything
-ever learned, and that keeps new text from erasing old. It used to hold 1,024 sequences of 33
-tokens, about 34k tokens. On Tiny Shakespeare (226k training tokens) that was a seventh of the
-text, and rehearsal memorized that seventh: held-out perplexity went from 581 to 1,914 over
-14k `/train-llm` steps.
+The replay buffer keeps up to `replay-tokens` of learned text: about a million by default,
+which is about 4.7 MB in memory and 1.7 MB in the gzipped checkpoint (1.6 bytes per token).
+The budget counts tokens kept, not blocks, so a corpus posted one sentence at a time fills it
+as fully as one posted in large requests. Once more text than that has been learned, each new
+block is admitted with probability budget ÷ tokens seen and evicts random blocks until it
+fits. The buffer stays a near-uniform sample of everything ever learned, which keeps new text
+from erasing old. It used to hold 1,024 sequences of 33 tokens, about 34k tokens. On Tiny
+Shakespeare (226k training tokens) that was a seventh of the text, and rehearsal memorized
+that seventh: held-out perplexity went from 581 to 1,914 over 14k `/train-llm` steps.
 
 Every training window is `block_size + 1` tokens starting at a random one of its block's
 first 256 positions; the overlap keeps it full length everywhere but at the end of the text.
@@ -150,15 +152,16 @@ of fixed 33-token cuts, 17 tokens on average, so each step now sees about twice 
 `/train-llm {"steps": n}` runs up to `n` more steps over the replay buffer alone, for when
 replies still read undertrained.
 
-**Held-out text and early stopping.** Once the replay buffer holds 16 blocks (about 4k
-tokens), one new block in 16 is held out instead of trained on, up to 32 blocks (about 8k
-tokens); a small corpus trains on everything. `/train-llm` measures the full-softmax loss on
+**Held-out text and early stopping.** Once the replay buffer holds 16 blocks (16 texts, or
+about 4k tokens of long text), one new block in 16 is held out instead of trained on; a small
+corpus trains on everything. `/train-llm` measures the full-softmax loss on
 fixed windows of held-out text before it starts and every 200 steps. Only the part of a block
 that no other block repeats is held out: all of a short text posted on its own, or a long
 text's block minus the `block_size` tokens it shares with each neighbour. So no held-out target
-is ever a training target, and text posted a sentence at a time is validated too. Each
-held-out piece gets a window at its start, and one at its end when two fit without overlapping. It keeps the best
-weights, stops once three checks in a row fail to improve (`stopped_early: true`), and ends on
+is ever a training target, and text posted a sentence at a time is validated too. The held-out
+set is a 32-piece reservoir; a piece that loses its place is trained on rather than dropped.
+Each piece gets a window at its start, and one at its end when two fit without overlapping.
+`/train-llm` keeps the best weights, stops once three checks in a row fail to improve (`stopped_early: true`), and ends on
 the best weights, which can be the ones it started with, so more rehearsal never makes
 held-out text less likely. The response's `validation_loss` is that loss for the weights it
 ended on. `/learn-llm` doesn't stop early: new text should be learned even if it moves the

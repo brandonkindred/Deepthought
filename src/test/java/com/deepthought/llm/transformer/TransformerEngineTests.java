@@ -280,7 +280,7 @@ public class TransformerEngineTests {
 	 */
 	@Test
 	public void shortSeparateTextsStillValidate() {
-		for (int i = 0; i < 1500; i++) {
+		for (int i = 0; i < 700; i++) {
 			engine.learn(noise(20, 30, 1000 + i), 0);
 		}
 		assertTrue(engine.validation().size() >= 8, "held out " + engine.validation().size());
@@ -296,6 +296,51 @@ public class TransformerEngineTests {
 			}
 		}
 		assertNotNull(engine.validationLoss());
+	}
+
+	/**
+	 * The replay budget is in tokens. Short texts are short blocks, so counting every block as a
+	 *  full stride filled a "65k-token" buffer with 256 sentences and threw the rest away.
+	 */
+	@Test
+	public void shortTextsFillTheTokenBudgetNotABlockCount() {
+		// 600 sentences of 20 tokens (12k) under a 16,384-token budget: counted as full blocks,
+		//  the budget held 64 of them
+		TransformerEngine short_texts = new TransformerEngine(smallWithReplay(1 << 14), new InMemoryTransformerCheckpointStore());
+		for (int i = 0; i < 600; i++) {
+			short_texts.learn(noise(20, 30, 5000 + i), 0);
+		}
+		assertEquals(short_texts.replay().size() + short_texts.validation().size(), 600,
+				"every sentence is kept, for training or held out");
+		assertTrue(short_texts.validation().size() == TransformerEngine.VALIDATION_BLOCKS,
+				"held-out pieces past the cap go back to training");
+	}
+
+	/** Once the budget is full, what is kept stays an even mix of early and late text. */
+	@Test
+	public void aFullBudgetKeepsAnEvenSampleOfEverythingLearned() {
+		TransformerEngine tight = new TransformerEngine(
+				new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 1000, 4_000, 3L), new InMemoryTransformerCheckpointStore());
+		for (int i = 0; i < 800; i++) {  // 16k tokens through a 4k-token budget
+			String half = i < 400 ? "early" : "late";
+			java.util.Random random = new java.util.Random(i);
+			List<String> words = new java.util.ArrayList<>();
+			for (int w = 0; w < 20; w++) {
+				words.add(half + random.nextInt(30));
+			}
+			tight.learn(words, 0);
+		}
+		int kept = 0;
+		int early = 0;
+		for (int[] block : tight.replay()) {
+			kept += block.length;
+			if (tight.model().tokenOf(block[0]).startsWith("early")) {
+				early++;
+			}
+		}
+		assertTrue(kept <= 4_000 && kept > 3_800, "kept " + kept + " tokens of a 4,000 budget");
+		double share = (double) early / tight.replay().size();
+		assertTrue(share > 0.4 && share < 0.6, "early text is " + share + " of the buffer");
 	}
 
 	/**

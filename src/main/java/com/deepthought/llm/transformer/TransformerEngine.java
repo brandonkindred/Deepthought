@@ -89,7 +89,10 @@ public class TransformerEngine implements LanguageModelEngine {
 	private volatile boolean loaded = false;
 	private TransformerModel model;
 	private final List<int[]> replay = new ArrayList<>();
+	/** Tokens offered to the replay buffer over the model's lifetime (its own text, see {@link #ownLength}). */
 	private long replay_seen = 0;
+	/** Tokens of own text the replay buffer holds now. */
+	private long replay_kept = 0;
 	private final List<int[]> validation = new ArrayList<>();
 	private long validation_seen = 0;
 
@@ -145,11 +148,16 @@ public class TransformerEngine implements LanguageModelEngine {
 			for (int i = 0; i < blocks.size(); i++) {
 				int[] block = blocks.get(i);
 				int[] own = ownText(block, i == 0, i == blocks.size() - 1);
-				if (own.length >= 2 && holdOut()) {
-					keep(validation, own, ++validation_seen, VALIDATION_BLOCKS);
-				} else {
-					fresh.add(block);
-					keep(replay, block, ++replay_seen, replayBlocks());
+				int[] train = block;
+				if (own.length >= 2 && shouldHoldOut()) {
+					// the held-out set is a capped reservoir: whichever piece loses its place, the
+					//  one evicted or this one (whole), is trained on instead of being lost
+					int[] displaced = holdOut(own);
+					train = displaced == own ? block : displaced;
+				}
+				if (train != null) {
+					fresh.add(train);
+					remember(train);
 				}
 			}
 			// 16 steps per block_size new tokens, as when the budget counted fixed sequences
@@ -327,21 +335,55 @@ public class TransformerEngine implements LanguageModelEngine {
 	}
 
 	/** Whether the next new block is held out for validation instead of trained on. */
-	private boolean holdOut() {
-		return replayBlocks() > 0 && replay.size() >= VALIDATION_AFTER && random.nextInt(VALIDATION_SHARE) == 0;
-	}
-
-	private int replayBlocks() {
-		int tokens = config.getReplayTokens();
-		return tokens == 0 ? 0 : Math.max(1, tokens / stride());
+	private boolean shouldHoldOut() {
+		return config.getReplayTokens() > 0 && replay.size() >= VALIDATION_AFTER
+				&& random.nextInt(VALIDATION_SHARE) == 0;
 	}
 
 	private int replayTokens() {
-		int total = 0;
-		for (int[] block : replay) {
-			total += Math.min(stride(), block.length);
+		return (int) replay_kept;
+	}
+
+	/** Tokens of text a block adds: its overlap with the next block is that block's text. */
+	private int ownLength(int[] block) {
+		return Math.min(stride(), block.length);
+	}
+
+	/**
+	 * Keeps {@code block} for rehearsal within the {@code replay_tokens} budget, counted in
+	 *  tokens rather than blocks, since a short text is a short block. Until the budget is
+	 *  reached everything is kept. After that a block is admitted with probability
+	 *  {@code budget / tokens seen}, the share of all text the budget can hold, and evicts
+	 *  randomly chosen blocks until it fits. Every token learned so far then has about the same
+	 *  chance of being in the buffer. A block larger than the whole budget is kept only when the
+	 *  buffer is otherwise empty.
+	 */
+	private void remember(int[] block) {
+		int budget = config.getReplayTokens();
+		if (budget == 0) {
+			return;
 		}
-		return total;
+		int length = ownLength(block);
+		replay_seen += length;
+		if (replay_kept + length > budget) {
+			if (random.nextDouble() * replay_seen >= budget) {
+				return;
+			}
+			while (!replay.isEmpty() && replay_kept + length > budget) {
+				evictRandomBlock();
+			}
+		}
+		replay.add(block);
+		replay_kept += length;
+	}
+
+	/** Removes a uniformly chosen block in constant time (order doesn't matter). */
+	private void evictRandomBlock() {
+		int i = random.nextInt(replay.size());
+		int last = replay.size() - 1;
+		replay_kept -= ownLength(replay.get(i));
+		replay.set(i, replay.get(last));
+		replay.remove(last);
 	}
 
 	private int[] encode(List<String> tokens) {
@@ -372,21 +414,22 @@ public class TransformerEngine implements LanguageModelEngine {
 	}
 
 	/**
-	 * Reservoir sampling: once {@code seen} blocks have been offered, each is retained with
-	 *  probability {@code capacity / seen}.
+	 * Offers held-out text to the validation reservoir ({@link #VALIDATION_BLOCKS} pieces, each
+	 *  kept with equal probability). Returns the piece that didn't make it, the one evicted or
+	 *  {@code piece} itself, so the caller can train on it; {@code null} when nothing was
+	 *  displaced.
 	 */
-	private void keep(List<int[]> reservoir, int[] block, long seen, int capacity) {
-		if (capacity == 0) {
-			return;
+	private int[] holdOut(int[] piece) {
+		validation_seen++;
+		if (validation.size() < VALIDATION_BLOCKS) {
+			validation.add(piece);
+			return null;
 		}
-		if (reservoir.size() < capacity) {
-			reservoir.add(block);
-		} else {
-			long slot = (long) (random.nextDouble() * seen);
-			if (slot < capacity) {
-				reservoir.set((int) slot, block);
-			}
+		long slot = (long) (random.nextDouble() * validation_seen);
+		if (slot < VALIDATION_BLOCKS) {
+			return validation.set((int) slot, piece);
 		}
+		return piece;
 	}
 
 	// ------------------------------------------------------------------ decoding
@@ -588,6 +631,7 @@ public class TransformerEngine implements LanguageModelEngine {
 				model = null;
 				replay.clear();
 				replay_seen = 0;
+				replay_kept = 0;
 				validation.clear();
 				validation_seen = 0;
 				throw new TransformerUnavailableException("could not read the transformer checkpoint", e);
@@ -646,7 +690,12 @@ public class TransformerEngine implements LanguageModelEngine {
 			model = restored;
 			replay.clear();
 			replay.addAll(blocks);
-			replay_seen = seen;
+			replay_kept = 0;
+			for (int[] block : replay) {
+				replay_kept += ownLength(block);
+			}
+			// checkpoints written before the budget was in tokens counted blocks here
+			replay_seen = Math.max(seen, replay_kept);
 			validation.clear();
 			validation.addAll(held);
 			validation_seen = held_seen;
@@ -655,18 +704,15 @@ public class TransformerEngine implements LanguageModelEngine {
 	}
 
 	/**
-	 * Shrinks a restored replay buffer to the configured capacity, which may have been lowered
-	 *  since the checkpoint was saved. {@link #remember} only replaces slots below the capacity,
-	 *  so anything past it would otherwise stay forever. A uniform subsample of a reservoir
-	 *  sample is still a uniform sample of everything seen.
+	 * Shrinks a restored replay buffer to the configured token budget, which may have been
+	 *  lowered since the checkpoint was saved, by evicting random blocks; a random subsample of
+	 *  a near-uniform sample is still near-uniform.
 	 */
 	private void fitReplayToCapacity() {
-		int capacity = replayBlocks();
-		if (replay.size() <= capacity) {
-			return;
+		int budget = config.getReplayTokens();
+		while (!replay.isEmpty() && replay_kept > budget) {
+			evictRandomBlock();
 		}
-		Collections.shuffle(replay, random);
-		replay.subList(capacity, replay.size()).clear();
 	}
 
 	/** Blocks in the replay buffer, for tests in this package. */
