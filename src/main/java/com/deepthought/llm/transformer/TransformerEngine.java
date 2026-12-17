@@ -39,7 +39,8 @@ import com.deepthought.llm.LanguageModelEngine;
  * <h3>Validation</h3>
  * Once the replay buffer holds {@link #VALIDATION_AFTER} blocks, one new block in
  *  {@link #VALIDATION_SHARE} is held out instead of trained on, up to
- *  {@link #VALIDATION_BLOCKS}. {@link #rehearse} measures the full-softmax loss on them every
+ *  {@link #VALIDATION_BLOCKS}: only the part of it no other block repeats, so no held-out
+ *  target is ever trained on. {@link #rehearse} measures the full-softmax loss on them every
  *  {@link #VALIDATION_INTERVAL} steps, keeps the best weights, stops once
  *  {@link #VALIDATION_PATIENCE} checks in a row fail to improve, and ends on the best weights,
  *  so extra rehearsal can't make held-out text less likely. The model, the replay buffer and
@@ -140,9 +141,12 @@ public class TransformerEngine implements LanguageModelEngine {
 			int new_tokens = model.addTokens(new LinkedHashSet<>(tokens));
 			int[] ids = encode(tokens);
 			List<int[]> fresh = new ArrayList<>();
-			for (int[] block : blocks(ids)) {
-				if (holdOut()) {
-					keep(validation, block, ++validation_seen, VALIDATION_BLOCKS);
+			List<int[]> blocks = blocks(ids);
+			for (int i = 0; i < blocks.size(); i++) {
+				int[] block = blocks.get(i);
+				int[] own = ownText(block, i == 0, i == blocks.size() - 1);
+				if (own.length >= 2 && holdOut()) {
+					keep(validation, own, ++validation_seen, VALIDATION_BLOCKS);
 				} else {
 					fresh.add(block);
 					keep(replay, block, ++replay_seen, replayBlocks());
@@ -278,29 +282,34 @@ public class TransformerEngine implements LanguageModelEngine {
 	}
 
 	/**
-	 * Fixed windows over the held-out blocks, so the same text is measured at every check. Blocks
-	 *  overlap: a held-out block's first {@code block_size} tokens are also the tail of the
-	 *  block before it, and its last {@code block_size} are the head of the next one, either of
-	 *  which may be trained on. Every window therefore lies within positions
-	 *  {@code [block_size, stride())}, the block's own text, so no target it scores is ever a
-	 *  training target. Two windows per block, where the block is long enough.
+	 * The part of a block shared with no other block. Blocks of one text overlap by
+	 *  {@code block_size} tokens: all but the text's first block begin with the previous block's
+	 *  last {@code block_size} tokens, and all but its last run that far into the next block. Texts
+	 *  learned separately share nothing, so a whole short text is its own text. Only this part is
+	 *  held out, which keeps every held-out target out of training.
+	 */
+	private int[] ownText(int[] block, boolean first_of_text, boolean last_of_text) {
+		int from = first_of_text ? 0 : model.blockSize();
+		int to = last_of_text ? block.length : Math.min(stride(), block.length);
+		return from >= to ? new int[0] : java.util.Arrays.copyOfRange(block, from, to);
+	}
+
+	/**
+	 * Fixed windows over the held-out text, so the same text is measured at every check: one at
+	 *  the start of each held-out piece and, when two windows fit without overlapping, one at its
+	 *  end, so no target is counted twice.
+	 *  Held-out pieces are only text no training block contains (see {@link #ownText}).
 	 */
 	List<int[]> validationWindows() {
 		List<int[]> windows = new ArrayList<>();
-		int t = model.blockSize();
-		int length = t + 1;
-		for (int[] block : validation) {
-			int own_end = Math.min(stride(), block.length);
-			int span = own_end - t;
-			if (span < 2) {
-				continue;  // too short to hold any text that isn't shared with a neighbour
+		int length = model.blockSize() + 1;
+		for (int[] held : validation) {
+			if (held.length < 2) {
+				continue;
 			}
-			int second = t + Math.max(0, span - length);
-			for (int start : second > t ? new int[] { t, second } : new int[] { t }) {
-				int end = Math.min(own_end, start + length);
-				if (end - start >= 2) {
-					windows.add(java.util.Arrays.copyOfRange(block, start, end));
-				}
+			windows.add(java.util.Arrays.copyOfRange(held, 0, Math.min(length, held.length)));
+			if (held.length >= 2 * length) {
+				windows.add(java.util.Arrays.copyOfRange(held, held.length - length, held.length));
 			}
 		}
 		return windows;

@@ -274,6 +274,31 @@ public class TransformerEngineTests {
 	}
 
 	/**
+	 * Text posted as many short requests (a sentence each) is one block per request. Such a
+	 *  block overlaps nothing, so all of it can be held out; it used to be held out and then
+	 *  skipped, leaving no validation at all.
+	 */
+	@Test
+	public void shortSeparateTextsStillValidate() {
+		for (int i = 0; i < 1500; i++) {
+			engine.learn(noise(20, 30, 1000 + i), 0);
+		}
+		assertTrue(engine.validation().size() >= 8, "held out " + engine.validation().size());
+		List<int[]> windows = engine.validationWindows();
+		assertEquals(windows.size(), engine.validation().size(), "one window per held-out sentence");
+		for (int[] window : windows) {
+			assertEquals(window.length, 17, "a 20-token sentence gives a full window");
+			for (int from = 1; from + 8 <= window.length; from++) {
+				int[] run = Arrays.copyOfRange(window, from, from + 8);
+				for (int[] block : engine.replay()) {
+					assertFalse(contains(block, run), "a held-out sentence is also trained on");
+				}
+			}
+		}
+		assertNotNull(engine.validationLoss());
+	}
+
+	/**
 	 * A held-out block's own text runs from block_size to the stride. With a context of 256 or
 	 *  more and a fixed 256-token stride that range was empty, so validation silently switched
 	 *  off; the stride now grows with the context.
