@@ -201,6 +201,8 @@ public class TransformerEngine implements LanguageModelEngine {
 		Double best = held_out.isEmpty() ? null : model.exactLoss(held_out);
 		double[][] best_weights = best == null ? null : model.copyWeights();
 		int since_best = 0;
+		List<int[]> last_batch = null;
+		boolean last_exact = false;
 		if (!fresh.isEmpty() || !replay.isEmpty()) {
 			for (int s = 0; s < steps; s++) {
 				List<int[]> batch = new ArrayList<>(config.getBatchSize());
@@ -221,6 +223,8 @@ public class TransformerEngine implements LanguageModelEngine {
 					first = loss;
 				}
 				last = loss;
+				last_batch = batch;
+				last_exact = exact || !model.mayUseSampledSoftmax();
 				ran++;
 				if (best != null && ran % VALIDATION_INTERVAL == 0) {
 					double held = model.exactLoss(held_out);
@@ -234,6 +238,11 @@ public class TransformerEngine implements LanguageModelEngine {
 					}
 				}
 			}
+		}
+		if (!last_exact && last_batch != null) {
+			// stopped early on a sampled step: report its batch on the same full-softmax scale as
+			//  initial_loss (measured after the step, before any rollback, as nearly as possible)
+			last = model.exactLoss(last_batch);
 		}
 		if (best_weights != null) {
 			// the last stretch (after the last check, or a worse run since the best) is discarded
@@ -266,15 +275,26 @@ public class TransformerEngine implements LanguageModelEngine {
 	}
 
 	/**
-	 * Fixed windows over the held-out blocks: two per block, at its start and half way, so the
-	 *  same text is measured at every check.
+	 * Fixed windows over the held-out blocks, so the same text is measured at every check. Blocks
+	 *  overlap: a held-out block's first {@code block_size} tokens are also the tail of the
+	 *  block before it, and its last {@code block_size} are the head of the next one, either of
+	 *  which may be trained on. Every window therefore lies within positions
+	 *  {@code [block_size, BLOCK_STRIDE)}, the block's own text, so no target it scores is ever a
+	 *  training target. Two windows per block, where the block is long enough.
 	 */
-	private List<int[]> validationWindows() {
+	List<int[]> validationWindows() {
 		List<int[]> windows = new ArrayList<>();
-		int length = model.blockSize() + 1;
+		int t = model.blockSize();
+		int length = t + 1;
 		for (int[] block : validation) {
-			for (int start : new int[] { 0, Math.min(BLOCK_STRIDE, block.length) / 2 }) {
-				int end = Math.min(block.length, start + length);
+			int own_end = Math.min(BLOCK_STRIDE, block.length);
+			int span = own_end - t;
+			if (span < 2) {
+				continue;  // too short to hold any text that isn't shared with a neighbour
+			}
+			int second = t + Math.max(0, span - length);
+			for (int start : second > t ? new int[] { t, second } : new int[] { t }) {
+				int end = Math.min(own_end, start + length);
 				if (end - start >= 2) {
 					windows.add(java.util.Arrays.copyOfRange(block, start, end));
 				}

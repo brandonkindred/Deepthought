@@ -152,7 +152,9 @@ replies still read undertrained.
 **Held-out text and early stopping.** Once the replay buffer holds 16 blocks (about 4k
 tokens), one new block in 16 is held out instead of trained on, up to 32 blocks (about 8k
 tokens); a small corpus trains on everything. `/train-llm` measures the full-softmax loss on
-two fixed windows per held-out block before it starts and every 200 steps. It keeps the best
+two fixed windows per held-out block before it starts and every 200 steps. The windows stay
+clear of the `block_size` tokens a held-out block shares with each neighbour, which may be
+trained on, so no held-out target is ever a training target. It keeps the best
 weights, stops once three checks in a row fail to improve (`stopped_early: true`), and ends on
 the best weights, which can be the ones it started with, so more rehearsal never makes
 held-out text less likely. The response's `validation_loss` is that loss for the weights it

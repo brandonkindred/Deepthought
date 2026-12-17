@@ -237,6 +237,64 @@ public class TransformerEngineTests {
 				"the model ends on the weights the result reports");
 	}
 
+	/**
+	 * Blocks overlap their neighbours by {@code block_size} tokens, so holding out a block
+	 *  doesn't hold out its edges. No validation window may score a token sequence that a
+	 *  training block also contains.
+	 */
+	@Test
+	public void heldOutWindowsNeverScoreTrainingText() {
+		engine.learn(noise(160 * TransformerEngine.BLOCK_STRIDE, 30, 5), 0);
+		List<int[]> windows = engine.validationWindows();
+		assertTrue(windows.size() >= 6, "only " + windows.size() + " windows");
+		// any 8 consecutive targets found in a training block were trained on (a chance match of
+		//  8 tokens from 30 words is about 1 in 6.6e11)
+		int k = 8;
+		for (int[] window : windows) {
+			for (int from = 1; from + k <= window.length; from++) {
+				int[] run = Arrays.copyOfRange(window, from, from + k);
+				for (int[] block : engine.replay()) {
+					assertFalse(contains(block, run), "held-out targets at " + from + " are also trained on");
+				}
+			}
+		}
+	}
+
+	private static boolean contains(int[] haystack, int[] needle) {
+		outer:
+		for (int i = 0; i + needle.length <= haystack.length; i++) {
+			for (int j = 0; j < needle.length; j++) {
+				if (haystack[i + j] != needle[j]) {
+					continue outer;
+				}
+			}
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * A sampled-softmax step's own loss covers only its candidates and reads low. When rehearsal
+	 *  stops early it skips the exactly-measured last step, so it must measure its final batch
+	 *  itself, or final_loss isn't comparable with initial_loss.
+	 */
+	@Test
+	public void anEarlyStopStillReportsFullSoftmaxLoss() {
+		TransformerEngine sampled = new TransformerEngine(
+				new TransformerConfig(16, 2, 2, 16, 1e-2, 4, 5000, 1 << 16, 3L, 1, 0, 32), store);
+		sampled.learn(noise(160 * TransformerEngine.BLOCK_STRIDE, 2000, 6), 0);
+		assertTrue(sampled.model().mayUseSampledSoftmax());
+		sampled.rehearse(400);
+
+		TrainingResult result = sampled.rehearse(TransformerEngine.MAX_STEPS);
+
+		assertTrue(result.isStoppedEarly());
+		// uniform noise over 2,000 words: the full softmax can't do much better than ln(2000) = 7.6,
+		//  while ~160 sampled candidates would read near ln(160) = 5.1
+		assertTrue(result.getFinalLoss() > Math.log(2000) - 1.0, "final_loss " + result.getFinalLoss()
+				+ " is on the sampled scale; initial_loss was " + result.getInitialLoss());
+	}
+
 	/** Checkpoints written before held-out text existed end after the replay buffer; they still load. */
 	@Test
 	public void checkpointsWithoutHeldOutTextStillLoad() throws Exception {
