@@ -18,9 +18,9 @@ public final class ChatResult {
 		max_tokens,
 		/** Emitted sentence-ending punctuation. */
 		sentence_end,
-		/** No context token has an edge at the needed distance. */
+		/** The engine had no continuation (graph: no context token has an edge at the needed distance). */
 		no_continuation,
-		/** None of the prompt's tokens have been learned. */
+		/** None of the prompt's tokens are known to the engine. */
 		unknown_prompt
 	}
 
@@ -29,9 +29,18 @@ public final class ChatResult {
 	private final StopReason stop_reason;
 	private final List<String> unknown_tokens;
 	private final List<List<Map<String, Object>>> candidates;
+	private final String engine;
+	private final List<List<Map<String, Object>>> attention;
 
 	public ChatResult(String reply, List<String> tokens, StopReason stop_reason, List<String> unknown_tokens,
 			List<List<Map<String, Object>>> candidates) {
+		this(reply, tokens, stop_reason, unknown_tokens, candidates, null, null);
+	}
+
+	public ChatResult(String reply, List<String> tokens, StopReason stop_reason, List<String> unknown_tokens,
+			List<List<Map<String, Object>>> candidates, String engine, List<List<Map<String, Object>>> attention) {
+		this.engine = engine;
+		this.attention = attention;
 		this.reply = reply;
 		this.tokens = tokens;
 		this.stop_reason = stop_reason;
@@ -67,5 +76,17 @@ public final class ChatResult {
 	@JsonProperty("candidates")
 	public List<List<Map<String, Object>>> getCandidates() {
 		return candidates;
+	}
+
+	@Schema(description = "Engine that generated the reply", example = "transformer")
+	@JsonProperty("engine")
+	public String getEngine() {
+		return engine;
+	}
+
+	@Schema(description = "Per step, the context tokens the transformer's last layer attended to most; only when include_attention=true")
+	@JsonProperty("attention")
+	public List<List<Map<String, Object>>> getAttention() {
+		return attention;
 	}
 }

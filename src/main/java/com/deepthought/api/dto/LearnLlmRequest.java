@@ -13,6 +13,9 @@ public class LearnLlmRequest {
 	@Schema(description = "How many following tokens each token is linked to (1-16)", example = "4", defaultValue = "4")
 	private Integer window;
 
+	@Schema(description = "Transformer optimizer steps (0-5000); omit to size the budget to the text, 0 to skip training", example = "64")
+	private Integer transformer_steps;
+
 	public LearnLlmRequest() {}
 
 	public LearnLlmRequest(String text, Integer window) {
@@ -36,5 +39,15 @@ public class LearnLlmRequest {
 
 	public void setWindow(Integer window) {
 		this.window = window;
+	}
+
+	@JsonProperty("transformer_steps")
+	public Integer getTransformerSteps() {
+		return transformer_steps;
+	}
+
+	@JsonProperty("transformer_steps")
+	public void setTransformerSteps(Integer transformer_steps) {
+		this.transformer_steps = transformer_steps;
 	}
 }
