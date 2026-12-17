@@ -30,7 +30,7 @@ import com.deepthought.llm.LanguageModelEngine;
  *
  * <h3>Learning</h3>
  * Each learn call grows the vocabulary with the text's new tokens, cuts the text into
- *  overlapping blocks of {@link #BLOCK_STRIDE}{@code  + block_size} tokens and runs a bounded
+ *  overlapping blocks of {@link #stride()}{@code  + block_size} tokens and runs a bounded
  *  number of AdamW steps. Every training window is a full {@code block_size + 1} tokens drawn
  *  at a random offset of a block. Batches mix the new blocks with a replay buffer of earlier
  *  ones (reservoir-sampled up to {@code replay_tokens}, so it stays a uniform sample of
@@ -63,7 +63,10 @@ public class TransformerEngine implements LanguageModelEngine {
 	private static final int VALIDATION_MAGIC = 0x44545456; // "DTTV"
 	private static final double NEW_TEXT_SHARE = 0.75;
 
-	/** Window start positions per block; a block also carries the next {@code block_size} tokens. */
+	/**
+	 * Window start positions per block, for contexts up to 64 tokens; a block also carries the
+	 *  next {@code block_size} tokens. See {@link #stride()}.
+	 */
 	static final int BLOCK_STRIDE = 256;
 	/** Replay blocks needed before any text is held out, so a small corpus trains on everything. */
 	static final int VALIDATION_AFTER = 16;
@@ -262,14 +265,14 @@ public class TransformerEngine implements LanguageModelEngine {
 
 	/**
 	 * A window of up to {@code block_size + 1} tokens starting at a random one of the block's
-	 *  first {@link #BLOCK_STRIDE} positions. Positions are absolute and a prompt always starts
+	 *  first {@link #stride()} positions. Positions are absolute and a prompt always starts
 	 *  at position 0, so every phrase must also be seen at the start of the context: training
 	 *  only on windows that start where the text was cut would teach "the dog" only at the
 	 *  position it happened to occupy. Blocks overlap by {@code block_size} tokens, so the
 	 *  window is full length everywhere but at the end of the text.
 	 */
 	int[] randomWindow(int[] block) {
-		int start = random.nextInt(Math.max(1, Math.min(BLOCK_STRIDE, block.length - 1)));
+		int start = random.nextInt(Math.max(1, Math.min(stride(), block.length - 1)));
 		int end = Math.min(block.length, start + model.blockSize() + 1);
 		return start == 0 && end == block.length ? block : java.util.Arrays.copyOfRange(block, start, end);
 	}
@@ -279,7 +282,7 @@ public class TransformerEngine implements LanguageModelEngine {
 	 *  overlap: a held-out block's first {@code block_size} tokens are also the tail of the
 	 *  block before it, and its last {@code block_size} are the head of the next one, either of
 	 *  which may be trained on. Every window therefore lies within positions
-	 *  {@code [block_size, BLOCK_STRIDE)}, the block's own text, so no target it scores is ever a
+	 *  {@code [block_size, stride())}, the block's own text, so no target it scores is ever a
 	 *  training target. Two windows per block, where the block is long enough.
 	 */
 	List<int[]> validationWindows() {
@@ -287,7 +290,7 @@ public class TransformerEngine implements LanguageModelEngine {
 		int t = model.blockSize();
 		int length = t + 1;
 		for (int[] block : validation) {
-			int own_end = Math.min(BLOCK_STRIDE, block.length);
+			int own_end = Math.min(stride(), block.length);
 			int span = own_end - t;
 			if (span < 2) {
 				continue;  // too short to hold any text that isn't shared with a neighbour
@@ -303,6 +306,17 @@ public class TransformerEngine implements LanguageModelEngine {
 		return windows;
 	}
 
+	/**
+	 * Tokens between block starts: {@link #BLOCK_STRIDE}, or four times the context when that is
+	 *  longer. A held-out block's own text runs from {@code block_size} to the stride (the rest is
+	 *  shared with its neighbours, which may be trained on), so the stride must leave room there
+	 *  for two full validation windows; {@code 4 × block_size} leaves {@code 3 × block_size}. The
+	 *  model's context is fixed for its lifetime, so so is its stride.
+	 */
+	int stride() {
+		return Math.max(BLOCK_STRIDE, 4 * model.blockSize());
+	}
+
 	/** Whether the next new block is held out for validation instead of trained on. */
 	private boolean holdOut() {
 		return replayBlocks() > 0 && replay.size() >= VALIDATION_AFTER && random.nextInt(VALIDATION_SHARE) == 0;
@@ -310,13 +324,13 @@ public class TransformerEngine implements LanguageModelEngine {
 
 	private int replayBlocks() {
 		int tokens = config.getReplayTokens();
-		return tokens == 0 ? 0 : Math.max(1, tokens / BLOCK_STRIDE);
+		return tokens == 0 ? 0 : Math.max(1, tokens / stride());
 	}
 
 	private int replayTokens() {
 		int total = 0;
 		for (int[] block : replay) {
-			total += Math.min(BLOCK_STRIDE, block.length);
+			total += Math.min(stride(), block.length);
 		}
 		return total;
 	}
@@ -334,14 +348,15 @@ public class TransformerEngine implements LanguageModelEngine {
 	}
 
 	/**
-	 * Cuts {@code ids} into blocks starting every {@link #BLOCK_STRIDE} tokens, each running
+	 * Cuts {@code ids} into blocks starting every {@link #stride()} tokens, each running
 	 *  {@code block_size} tokens past the next block's start so that a window may start at any
 	 *  of its own positions and still be full length.
 	 */
 	private List<int[]> blocks(int[] ids) {
 		List<int[]> blocks = new ArrayList<>();
-		for (int start = 0; start + 1 < ids.length; start += BLOCK_STRIDE) {
-			int end = Math.min(ids.length, start + BLOCK_STRIDE + model.blockSize());
+		int stride = stride();
+		for (int start = 0; start + 1 < ids.length; start += stride) {
+			int end = Math.min(ids.length, start + stride + model.blockSize());
 			blocks.add(java.util.Arrays.copyOfRange(ids, start, end));
 		}
 		return blocks;

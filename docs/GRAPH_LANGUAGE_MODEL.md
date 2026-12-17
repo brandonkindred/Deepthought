@@ -125,7 +125,8 @@ stored in its checkpoint and ordered by first appearance. It doesn't reuse the g
 the checkpoint save fails, the request fails before the graph has changed, so a retry can't
 count the same edges twice. (If the graph commit is what fails, a retry only trains the
 transformer on that text once more.) Training cuts the token stream into blocks that start
-every 256 tokens and run `block_size` tokens into the next one, then runs
+every 256 tokens (or every `4 × block_size`, for contexts over 64) and run `block_size` tokens
+into the next one, then runs
 `transformer_steps` AdamW steps. When the field is omitted, the budget is 16 steps per
 `block_size` new tokens, clamped to 32–256. Each batch draws about 75% from the new text and
 25% from the replay buffer.

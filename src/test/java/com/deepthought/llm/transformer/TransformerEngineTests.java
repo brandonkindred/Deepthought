@@ -274,6 +274,35 @@ public class TransformerEngineTests {
 	}
 
 	/**
+	 * A held-out block's own text runs from block_size to the stride. With a context of 256 or
+	 *  more and a fixed 256-token stride that range was empty, so validation silently switched
+	 *  off; the stride now grows with the context.
+	 */
+	@Test
+	public void longContextsStillGetFullLeakFreeValidationWindows() {
+		for (int block_size : new int[] { 128, 256, 300 }) {
+			TransformerEngine wide = new TransformerEngine(
+					new TransformerConfig(8, 2, 1, block_size, 1e-2, 2, 1000, 1 << 22, 3L), new InMemoryTransformerCheckpointStore());
+			wide.learn(noise(200 * 4 * block_size, 30, block_size), 0);
+
+			List<int[]> windows = wide.validationWindows();
+			assertFalse(windows.isEmpty(), "no validation windows at block_size " + block_size);
+			assertEquals(windows.size(), 2 * wide.validation().size(), "two windows per held-out block");
+			for (int[] window : windows) {
+				assertEquals(window.length, block_size + 1);
+				for (int from = 1; from + 8 <= window.length; from += 8) {
+					int[] run = Arrays.copyOfRange(window, from, from + 8);
+					for (int[] block : wide.replay()) {
+						assertFalse(contains(block, run), "held-out targets are trained on at block_size " + block_size);
+					}
+				}
+			}
+			assertNotNull(wide.validationLoss());
+			assertEquals(wide.stride(), Math.max(TransformerEngine.BLOCK_STRIDE, 4 * block_size));
+		}
+	}
+
+	/**
 	 * A sampled-softmax step's own loss covers only its candidates and reads low. When rehearsal
 	 *  stops early it skips the exactly-measured last step, so it must measure its final batch
 	 *  itself, or final_loss isn't comparable with initial_loss.
